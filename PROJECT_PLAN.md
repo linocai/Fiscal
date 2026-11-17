@@ -36,8 +36,8 @@
 - 远程 MCP 与 TOTP Session 原始链路见 [TOTP 执行记录](archive/plans/2026-10-11-fiscal-totp-session_execution.md)；Backend 0043 导入批次见 [后端记录](archive/plans/2026-10-11-agent-first-backend-0043_execution.md)；Web 部署见 [Web 记录](archive/plans/2026-10-11-fiscal-web-console_execution.md)。
 - 真实账本尚无经 MCP 提交的批次；首轮一周闭环待记账 Agent 按新文档（配对码 + 写入窗口）复跑，Build54 重启已清空旧 Session。
 - 0042 无 downgrade，回退到 0041 前版本必须用验证过的整库恢复集；Build52 无迁移，前后备份 `fiscal-20261014T1234{29,31}Z.dump` 已验证。
-- 原生 App 2026-10-12 退役（tag `native-app-final`，本地归档 `~/文稿/Claude/Fiscal-archive/`），见 [退役记录](archive/plans/2026-10-12-native-app-retirement.md)；V2.4.0（51）客户端发布证据见 [发布记录](archive/releases/v2.4.0/RELEASE_STATE.md)。
-- TOTP 绑定临时材料仍在 `~/文稿/Codex/2026-10-11-fiscal-totp/`，首轮真实验收后由用户删除。
+- 原生 App 2026-10-12 退役（tag `native-app-final`，本地归档 `~/文稿/Agent/Claude/Fiscal-archive/`），见 [退役记录](archive/plans/2026-10-12-native-app-retirement.md)；V2.4.0（51）客户端发布证据见 [发布记录](archive/releases/v2.4.0/RELEASE_STATE.md)。
+- TOTP 绑定临时材料仍在 `~/文稿/Agent/Codex/2026-10-11-fiscal-totp/`，首轮真实验收后由用户删除。
 
 ## 当前 Plan
 
@@ -85,7 +85,7 @@
 - 2026-10-11：Web 凭证入口修正并重新部署，支持访问口令换取页面内存 key，公网认证与批次 smoke 通过；[Web 记录](archive/plans/2026-10-11-fiscal-web-console_execution.md)。
 - 2026-10-11：简化认证方案落地；公共 Agent 说明/discovery、Google Authenticator Session、一次性写入授权及 HZ/NB 部署完成；[执行记录](archive/plans/2026-10-11-fiscal-totp-session_execution.md)。
 - 2026-10-11：原生 App 冻结、工程与发布物归档、HZ/NB 旧发布目录清理完成；数据库、备份和现役 MCP 链路保留；[暂停归档记录](archive/plans/2026-10-11-fiscal-pause_archive_execution.md)。
-- 2026-10-12：原生 App 退役移出仓库（tag `native-app-final`），本地归档迁至 `~/文稿/Claude/Fiscal-archive/`；[退役记录](archive/plans/2026-10-12-native-app-retirement.md)。
+- 2026-10-12：原生 App 退役移出仓库（tag `native-app-final`），本地归档现位于 `~/文稿/Agent/Claude/Fiscal-archive/`；[退役记录](archive/plans/2026-10-12-native-app-retirement.md)。
 - 2026-10-14：V2.4.0（52）MCP 首次验收问题修复，NB/HZ 上线；[Build52 记录](archive/plans/2026-10-14-mcp-acceptance-build52_execution.md)。
 - 2026-10-17：V2.4.0（59）账目报销关联修复、编辑工具与面板账户页，NB/HZ 上线；[同一记录 §Build59](archive/plans/2026-10-17-review-fixes-build58_execution.md#build59账目报销关联编辑工具与面板账户页同日)。
 - 2026-10-31：V2.4.0（60）MCP 分期查询与转分期，HZ 上线；[Build60 记录](archive/plans/2026-10-31-installment-mcp-build60_execution.md)。
