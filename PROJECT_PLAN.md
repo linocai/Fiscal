@@ -1,6 +1,6 @@
 # Fiscal · PROJECT_PLAN
 
-> 更新：2026-12-06（Asia/Shanghai）｜当前发布：**V2.4.0（60）**｜目标版本：**V2.5.0**｜状态：**V2.5.0 施工、全链路验收与 Codex 独立总审（0 P0/0 P1）已通过，待授权提交与一条龙发布**
+> 更新：2026-12-06（Asia/Shanghai，V2.5.0 Build61 上线）｜当前发布：**V2.5.0（61）**｜下一阶段目标版本：**待定**｜状态：**桌面纯只读财务工作台 + 双处 TOTP SQLite 鉴权 + 37 MCP 工具已生产运行**
 
 ## 概述
 
@@ -19,18 +19,14 @@ Fiscal 为单人自用个人记账系统，采用 **Backend（NB，FastAPI/Postg
 
 ## 当前状态
 
-- **线上基线**：`V2.4.0 Build60`（tag `v2.4.0-build60` → `4088936`）；NB Backend release `/opt/fiscal/releases/5dca7810c3b1`（Alembic `20261010_0043`，回退 `99cc25da7ee7`）；HZ MCP `releases/20261031-build60-4088936`（30 工具，14 写工具）；HZ Web `releases/20261031-web-build60-4088936`。
-- **实际运行**：记账 Agent 真实业务闭环已跑通（2026-10-16 提交 63 笔、10-31 提交 33 笔，三方对账 0 差异）；2026-11-16 已完成 HZ Nginx 去 DNS 依赖与 `Restart=on-failure` 加固（提交 `4d5be0a`）。
-- **仓库基线**：`main` 在 `7c4a057`（领先 `origin/main` 1 个文档提交）；0042 无 downgrade，跨 0041 回退须使用已验证整库备份。
-- **待审债**：已清零——Codex `gpt-6.2-astra` 两轮只读总审覆盖 `v2.4.0-build58` (`5c45ec3`)..V2.5.0 工作区全量改动（含 Build59–60），修复 1 P0 + 2 P1 + 5 P2 + 1 P3 后复查 **`0 P0 / 0 P1` 放行**；详见 [V2.5.0 执行与验收记录](archive/plans/2026-12-06-v250-console-auth-redesign_execution.md)。
-- **待决事项**：V2.5.0 代码与验收已就绪，仅待用户授权提交推送 `main` 并执行 NB/HZ 一条龙发布（上线前确认未在记账）。
-- **下一动作**：获用户发布授权后执行 Block F（commit + push `main` + tag `v2.5.0-build61` → NB Backend / HZ MCP SQLite+AgentKey / HZ Web 上线 → 公网 smoke → 更新云事实卡并清理本地 Codex 运行目录）。
+- **线上基线**：**`V2.5.0 Build61`**（tag `v2.5.0-build61` → `5912f3c`，2026-12-06 上线）；NB Backend release `/opt/fiscal/releases/2f22a5730372`（Alembic `20261010_0043`，上一版 `5dca7810c3b1` 留作回退，前后备份 `fiscal-20261206T0804{14,15}Z.dump`）；HZ MCP `releases/20261206-build61-5912f3c`（`2.5.0+build61`，37 工具 / 15 写工具，SQLite `/var/lib/fiscal-mcp/auth.sqlite3` 0600，上一版 `20261031-build60-4088936` 留作回退）；HZ Web `releases/20261206-web-build61-5912f3c`（桌面 5 页纯只读工作台，上一版 `20261031-web-build60-4088936` 留作回退）。
+- **认证与运维**：桌面面板登录 1 次 TOTP（空闲 7 天 / 最长 30 天持久化），Agent 专用 Key 0 验证码读/暂存 + 批准页 1 次 TOTP 开 60 分钟持久化写入窗口，匿名 `POST /auth/challenges` 已关闭；本机 Agent Key 存于 `~/.config/fiscal/agent.env`（0600，不入库）。HZ Nginx 上游保持直连 NB IP + `Restart=on-failure`。
+- **待审债**：已清零——Codex `gpt-6.2-astra` 两轮只读总审覆盖 `v2.4.0-build58` (`5c45ec3`)..`v2.5.0-build61` 全量改动（含 Build59–60），修复 1 P0 + 2 P1 + 5 P2 + 1 P3 后 **`0 P0 / 0 P1` 放行**；详见 [V2.5.0 执行与验收记录](archive/plans/2026-12-06-v250-console-auth-redesign_execution.md)。
+- **下一动作**：日常正常使用新版桌面面板与 Agent 记账；后续按需从 Backlog 择项立项。
 
-## 当前 Plan（V2.5.0）
+## 当前 Plan
 
-1. **Block A–D（Backend / MCP / Web 重构）**：已完成并过全门禁（Backend 452 passed、MCP 56 passed + preflight、真库 Postgres E2E、1440×900 桌面全 5 页实测 0 错）；详见 [执行与验收记录](archive/plans/2026-12-06-v250-console-auth-redesign_execution.md)。
-2. **Block E（Codex 独立总审）**：已完成（覆盖 Build59–60 + V2.5.0，两轮复查 `0 P0 / 0 P1` 放行）。
-3. **Block F（提交与一条龙发布）**：待用户授权后上线并核验双机健康与资源收尾。
+当前无进行中的正式版本施工（V2.5.0 Build61 已闭环上线；详见 [执行与验收记录](archive/plans/2026-12-06-v250-console-auth-redesign_execution.md)）。
 
 ## Backlog
 
@@ -42,7 +38,7 @@ Fiscal 为单人自用个人记账系统，采用 **Backend（NB，FastAPI/Postg
 
 ## 里程碑索引
 
-- 2026-12-06：V2.5.0 桌面财务工作台重构、双处 TOTP 鉴权收紧与 MCP/Backend 补齐规划定稿；[执行计划](archive/plans/2026-12-06-v250-console-auth-redesign.md)。
+- 2026-12-06：V2.5.0（61）桌面纯只读财务工作台从零重写、双处 TOTP SQLite 持久化鉴权、MCP 37 工具与 Backend `data_revision` 修复，经 Codex 两轮总审（0 P0/0 P1）并完成 NB/HZ 上线（tag `v2.5.0-build61` → `5912f3c`）；[规划](archive/plans/2026-12-06-v250-console-auth-redesign.md)、[执行与发布记录](archive/plans/2026-12-06-v250-console-auth-redesign_execution.md)。
 - 2026-11-16：HZ Nginx 上游改 NB IP（去 DNS 依赖）并加 `Restart=on-failure` 加固（`4d5be0a`），版本不变。
 - 2026-10-31：V2.4.0（60）MCP 新增分期查询/检查/转分期（共 30 工具），HZ 上线；[Build60 记录](archive/plans/2026-10-31-installment-mcp-build60_execution.md)。
 - 2026-10-17：V2.4.0（59）账目报销关联修复、编辑工具与面板账户页，NB/HZ 上线；[Build59 记录](archive/plans/2026-10-17-review-fixes-build58_execution.md#build59账目报销关联编辑工具与面板账户页同日)。

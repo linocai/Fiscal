@@ -32,9 +32,20 @@
   - 采纳修复 9 项（全部 P0、2×P1、5×P2、1×P3）；未采纳 1 项 P2（Build59 既有报销单新增费用同键重试幂等差异，触发极窄，记入 Backlog）。
 - **第 2 轮定向复查**（`gpt-6.2-astra -e high --read-only --resume 01a24a45-13b9-7fa1-ad3c-e9f6539a6b62`，`20261206-155529-codex-47706`）：**`0 P0 / 0 P1`，明确放行**；9 项采纳修复全部核验闭环，仅留 1 项不阻断 P2（超过 50 笔分类下钻点击加载更多未返回前快速切换抽屉的并发分页回写，记入 Backlog）。
 
-## 4. 待发布检查清单（Block F，待用户授权执行）
+## 4. 生产发布与公网 Smoke 证据（2026-12-06 CST，已完成）
 
-1. 确认当前未在进行记账会话（重启 HZ MCP 会清空旧内存会话）。
-2. 提交并推送 `main`（含既有领先文档提交 `7c4a057`），打不可变 tag `v2.5.0-build61`。
-3. 部署 NB Backend（无迁移，仍保留 `5dca7810c3b1` 回退）→ 部署 HZ MCP（新增 `FISCAL_MCP_AGENT_KEY`、`FISCAL_MCP_STATE_DB=/var/lib/fiscal-mcp/auth.sqlite3`、安装更新后 `fiscal-mcp.service` 并 `daemon-reload`）→ 部署 HZ Web（`COPYFILE_DISABLE=1 tar --no-xattrs` + `runtime-config.production.js`）→ 公网只读与健康 smoke。
-4. 同步更新 iCloud `hz_info.md` 与 `NB_info.md`，清理本地 `~/.agents/runs/` 对应本次审查目录。
+- **Git 与 Tag**：`main` 发布提交 `5912f3c8dc26`（含前置 `7c4a057`），不可变 tag `v2.5.0-build61` 已推送至 `origin`。
+- **NB Backend**：
+  - 单提交 Backend 快照 `2f22a5730372` 经官方 `deploy.sh --apply --public-smoke` 上线 `/opt/fiscal/releases/2f22a5730372`（回退保留 `/opt/fiscal/releases/5dca7810c3b1`）。
+  - 零 Alembic 迁移（保持 `20261010_0043`）；前后双备份自动验证落盘：`fiscal-20261206T080414Z.dump`、`fiscal-20261206T080415Z.dump`；`fiscal-api.service` active，`health-check.sh` 与公网 `https://fiscal.linotsai.top/api/v1/health/live` 200。
+- **HZ MCP & Web**：
+  - MCP 发布 `/opt/fiscal-mcp/releases/20261206-build61-5912f3c`（回退保留 `20261031-build60-4088936`）；`/etc/fiscal/mcp.env`（`0640`）新增独立 `FISCAL_MCP_AGENT_KEY`（本机副本存 `~/.config/fiscal/agent.env` `0600`）、独立轮换 `FISCAL_MCP_BREAK_GLASS_KEY`（本机副本存 `~/.config/fiscal/break-glass.env` `0600`，修复原与后端 token 复用问题）、`FISCAL_MCP_STATE_DB=/var/lib/fiscal-mcp/auth.sqlite3`、7d/30d/60m 有效期，清空 `FISCAL_MCP_API_KEY`。
+  - `preflight.py --target production --env-file /etc/fiscal/mcp.env` 通过；安装新版 `fiscal-mcp.service`（含 `StateDirectory=fiscal-mcp` `0700`、`ReadWritePaths=/var/lib/fiscal-mcp`）并 `daemon-reload` + 重启；`/var/lib/fiscal-mcp` 权限 `0700`，`auth.sqlite3`/`-wal`/`-shm` 均 `0600`；Nginx 未改配置、零中断。
+  - Web 发布 `/opt/fiscal-web/releases/20261206-web-build61-5912f3c`（回退保留 `20261031-web-build60-4088936`，`COPYFILE_DISABLE=1 tar --no-xattrs` 零 `._*` 文件，注入 `runtime-config.production.js`）。
+- **公网全链路只读 Smoke（2026-12-06 16:07 CST）**：
+  - `https://fiscal.linotsai.top/api/v1/health/live` 200；
+  - `https://mcp.fiscal.linotsai.top/health` 200（`auth_mode=agent_key_and_panel_totp`, `state_store=sqlite`, `panel_idle_seconds=604800`, `panel_absolute_seconds=2592000`, `write_window_seconds=3600`）；
+  - 匿名 `POST /auth/challenges` 与 `/mcp` 均 401；
+  - Agent Key 0 验证码实测：`initialize` 返回 `2.5.0+build61`、`tools/list` 37 工具、`fiscal_list_accounts` 穿透 NB 正常返回 9 个账户、`kind="session"` 返回 `400 session_challenge_disabled`、路径注入 `../transactions/.../void` 直接返回 `invalid_params`；
+  - `https://console.fiscal.linotsai.top/`（含 `X-Frame-Options: DENY`）、`/runtime-config.js`（`mode: "session"`, `Cache-Control: no-store`）、`/agent/`、`/agent/approve/`、`/.well-known/fiscal-agent.json`（37 工具）、`/robots.txt` 全部 200。
+- **回退方式**：NB 切回 `/opt/fiscal/releases/5dca7810c3b1` 重启 `fiscal-api`；HZ 切回 `20261031-build60-4088936` / `20261031-web-build60-4088936` 并重启 `fiscal-mcp`。
