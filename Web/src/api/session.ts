@@ -1,116 +1,275 @@
-import type { AccessScope } from "./types";
-import { FiscalApiError } from "./adapter";
+import type { PanelSessionMeta, StoredPanelSession } from "./types";
 
-/** Read-only scopes the owner panel asks for; staging and commits stay with the Agent. */
-export const PANEL_SCOPES: AccessScope[] = ["read:reports", "read:ledger", "export:reports"];
+export const PANEL_SESSION_STORAGE_KEY = "fiscal.panel.session.v2";
 
-const STORAGE_KEY = "fiscal.panel.session";
+export interface PanelLogoutResult {
+  serverRevoked: boolean;
+  status?: number;
+}
 
-type Json = Record<string, unknown>;
+export class PanelAuthError extends Error {
+  readonly code: string;
+  readonly status?: number;
 
-const errorCode = (body: unknown): string | undefined => {
-  const error = body && typeof body === "object" ? (body as Json).error : undefined;
-  return error && typeof error === "object" && typeof (error as Json).code === "string" ? ((error as Json).code as string) : undefined;
+  constructor(code: string, message: string, status?: number) {
+    super(message);
+    this.name = "PanelAuthError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  invalid_totp: "验证码不正确或已过期，请核对认证器当前的 6 位数字。",
+  totp_reused: "该验证码刚使用过，请等待下一个 30 秒周期的新验证码。",
+  auth_rate_limited: "验证失败次数过多，已触发安全限流，请 5 分钟后再试。",
+  totp_unconfigured: "服务端尚未配置 TOTP 密钥，暂无法登录桌面面板。",
+  session_expired: "登录会话已过期或已注销，请重新输入验证码登录。",
+  unauthorized: "未检测到有效登录凭证，请重新验证登录。",
+  invalid_json: "请求格式异常，请刷新页面后重试。",
 };
 
-const friendly: Record<string, string> = {
-  invalid_totp: "验证码不正确或已过期，请输入当前的 6 位验证码。",
-  totp_reused: "这个验证码刚用过，请等下一个验证码（约 30 秒）。",
-  challenge_expired: "登录请求已过期，请重新输入当前验证码。",
-  auth_rate_limited: "尝试次数过多，请几分钟后再试。",
-  too_many_pending: "待批准的请求太多，请稍后再试。",
-};
+function extractErrorCode(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const err = (payload as Record<string, unknown>).error;
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object") {
+    const code = (err as Record<string, unknown>).code;
+    if (typeof code === "string") return code;
+  }
+  return undefined;
+}
 
-const errorMessage = (body: unknown, fallback: string): string => {
-  const code = errorCode(body);
-  if (code && friendly[code]) return friendly[code];
-  const error = body && typeof body === "object" ? (body as Json).error : undefined;
-  if (error && typeof error === "object" && typeof (error as Json).message === "string") return (error as Json).message as string;
+function extractErrorMessage(payload: unknown, fallback: string): string {
+  const code = extractErrorCode(payload);
+  if (code && AUTH_ERROR_MESSAGES[code]) {
+    return AUTH_ERROR_MESSAGES[code];
+  }
+  if (payload && typeof payload === "object") {
+    const err = (payload as Record<string, unknown>).error;
+    if (err && typeof err === "object") {
+      const msg = (err as Record<string, unknown>).message;
+      if (typeof msg === "string" && msg.trim()) return msg;
+    }
+  }
   return fallback;
-};
+}
 
-interface PendingLogin {
-  challengeId: string;
-  pollToken: string;
-  expiresAt: number;
+export function mapAuthErrorMessage(code: string, fallback?: string): string {
+  return AUTH_ERROR_MESSAGES[code] ?? fallback ?? "认证失败，请重试。";
+}
+
+function parseStoredSession(raw: string | null): StoredPanelSession | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.session_token !== "string" || !parsed.session_token.trim()) {
+      return null;
+    }
+    return {
+      session_token: parsed.session_token,
+      label: typeof parsed.label === "string" ? parsed.label : "owner-panel",
+      scopes: Array.isArray(parsed.scopes)
+        ? parsed.scopes.filter((s): s is string => typeof s === "string")
+        : ["read:reports", "read:ledger", "export:reports"],
+      issued_at: typeof parsed.issued_at === "string" ? parsed.issued_at : "",
+      session_expires_at:
+        typeof parsed.session_expires_at === "string" ? parsed.session_expires_at : "",
+      absolute_expires_at:
+        typeof parsed.absolute_expires_at === "string" ? parsed.absolute_expires_at : "",
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Authenticator login for the owner panel. The short-lived session token lives
- * in sessionStorage only (this tab, cleared when it closes) so a reload does
- * not ask for a new code; it is never put in localStorage, cookies or URLs.
+ * Manages the desktop panel's read-only Session token lifecycle:
+ * - POST /auth/panel/login
+ * - GET  /auth/panel/session
+ * - POST /auth/panel/logout
+ * Persisted in localStorage (`fiscal.panel.session.v2`) for 7d idle / 30d absolute continuity.
  */
-export class PanelSession {
-  private memoryToken: string | null = null;
-  /** A wrong code retries the same challenge instead of leaving orphans in the approval queue. */
-  private pending: PendingLogin | null = null;
+export class PanelSessionStore {
+  private memory: StoredPanelSession | null = null;
 
-  constructor(private readonly authBase: string) {}
+  constructor(private readonly authBase: string) {
+    this.memory = this.readFromStorage();
+  }
 
-  token(): string | null {
-    if (this.memoryToken) return this.memoryToken;
+  private readFromStorage(): StoredPanelSession | null {
     try {
-      this.memoryToken = window.sessionStorage.getItem(STORAGE_KEY);
+      return parseStoredSession(window.localStorage.getItem(PANEL_SESSION_STORAGE_KEY));
     } catch {
-      this.memoryToken = null;
+      return this.memory;
     }
-    return this.memoryToken;
+  }
+
+  private writeToStorage(session: StoredPanelSession): void {
+    this.memory = session;
+    try {
+      window.localStorage.setItem(PANEL_SESSION_STORAGE_KEY, JSON.stringify(session));
+    } catch {
+      // Keep in-memory session if storage is blocked.
+    }
+  }
+
+  getSession(): StoredPanelSession | null {
+    if (!this.memory) {
+      this.memory = this.readFromStorage();
+    }
+    return this.memory;
+  }
+
+  getToken(): string | null {
+    return this.getSession()?.session_token ?? null;
   }
 
   clear(): void {
-    this.memoryToken = null;
+    this.memory = null;
     try {
-      window.sessionStorage.removeItem(STORAGE_KEY);
+      window.localStorage.removeItem(PANEL_SESSION_STORAGE_KEY);
     } catch {
-      // Storage may be unavailable; the in-memory token is already gone.
+      // Ignore storage errors.
     }
   }
 
-  private save(token: string): void {
-    this.memoryToken = token;
+  /**
+   * Exchange a 6-digit TOTP code for a read-only panel Session token.
+   */
+  async login(code: string): Promise<StoredPanelSession> {
+    const cleaned = code.replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(cleaned)) {
+      throw new PanelAuthError("invalid_totp", "请输入 6 位数字验证码。");
+    }
+
+    let response: Response;
     try {
-      window.sessionStorage.setItem(STORAGE_KEY, token);
+      response = await fetch(`${this.authBase}/auth/panel/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ totp: cleaned }),
+      });
     } catch {
-      // Keep the in-memory token when storage is blocked.
+      throw new PanelAuthError("network_error", "无法连接 Fiscal 服务，请检查网络或服务状态。");
     }
+
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const errCode = extractErrorCode(payload) ?? "login_failed";
+      throw new PanelAuthError(
+        errCode,
+        extractErrorMessage(payload, `登录失败（HTTP ${response.status}）。`),
+        response.status,
+      );
+    }
+
+    const data = payload as Record<string, unknown>;
+    if (typeof data.session_token !== "string" || !data.session_token) {
+      throw new PanelAuthError("login_failed", "服务端未返回有效会话令牌，请重试。");
+    }
+
+    const session: StoredPanelSession = {
+      session_token: data.session_token,
+      label: typeof data.label === "string" ? data.label : "owner-panel",
+      scopes: Array.isArray(data.scopes)
+        ? data.scopes.filter((s): s is string => typeof s === "string")
+        : ["export:reports", "read:ledger", "read:reports"],
+      issued_at: typeof data.issued_at === "string" ? data.issued_at : "",
+      session_expires_at:
+        typeof data.session_expires_at === "string" ? data.session_expires_at : "",
+      absolute_expires_at:
+        typeof data.absolute_expires_at === "string" ? data.absolute_expires_at : "",
+    };
+
+    this.writeToStorage(session);
+    return session;
   }
 
-  private async post(path: string, body: Json, extraHeaders: Record<string, string> = {}): Promise<Json> {
-    const response = await fetch(`${this.authBase}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json", ...extraHeaders },
-      body: JSON.stringify(body),
-    });
-    const data = (await response.json().catch(() => ({}))) as Json;
-    if (!response.ok) throw new FiscalApiError(errorCode(data) ?? "login_failed", errorMessage(data, `登录失败（${response.status}）。`), response.status);
-    return data;
-  }
+  /**
+   * Verify stored session on boot via GET /auth/panel/session and refresh expiry metadata.
+   * Clears local storage and returns null on 401; rethrows on transient network/5xx errors
+   * so the user isn't logged out just because of a temporary hiccup.
+   */
+  async probe(): Promise<StoredPanelSession | null> {
+    const existing = this.getSession();
+    if (!existing) return null;
 
-  /** Create, approve and redeem a session challenge in one step with the current code. */
-  async login(code: string): Promise<void> {
-    if (!/^\d{6}$/.test(code)) throw new FiscalApiError("invalid_totp", "请输入 6 位数字验证码。");
-    if (!this.pending || this.pending.expiresAt - Date.now() < 30_000) {
-      const challenge = await this.post("/auth/challenges", { kind: "session", client_label: "Fiscal 面板", intent: "查看面板", scopes: PANEL_SCOPES });
-      this.pending = {
-        challengeId: String(challenge.challenge_id ?? ""),
-        pollToken: String(challenge.poll_token ?? ""),
-        expiresAt: Date.parse(String(challenge.expires_at ?? "")) || Date.now() + 9 * 60_000,
-      };
-    }
-    const { challengeId, pollToken } = this.pending;
+    let response: Response;
     try {
-      await this.post(`/auth/challenges/${encodeURIComponent(challengeId)}/approve`, { totp: code });
-    } catch (error) {
-      if (error instanceof FiscalApiError && error.code === "challenge_expired") this.pending = null;
-      throw error;
+      response = await fetch(`${this.authBase}/auth/panel/session`, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Session ${existing.session_token}`,
+        },
+      });
+    } catch {
+      throw new PanelAuthError("network_error", "无法连接 Fiscal 服务，无法验证当前会话。");
     }
-    this.pending = null;
-    const response = await fetch(`${this.authBase}/auth/challenges/${encodeURIComponent(challengeId)}`, {
-      headers: { Accept: "application/json", "X-Fiscal-Poll-Token": pollToken },
-    });
-    const polled = (await response.json().catch(() => ({}))) as Json;
-    const token = typeof polled.session_token === "string" ? polled.session_token : null;
-    if (!response.ok || !token) throw new FiscalApiError("login_failed", errorMessage(polled, "没有拿到会话，请重试。"), response.status);
-    this.save(token);
+
+    if (response.status === 401) {
+      this.clear();
+      return null;
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const code = extractErrorCode(payload) ?? "session_probe_failed";
+      throw new PanelAuthError(
+        code,
+        extractErrorMessage(payload, `验证会话失败（HTTP ${response.status}）。`),
+        response.status,
+      );
+    }
+
+    const meta = payload as Partial<PanelSessionMeta>;
+    const updated: StoredPanelSession = {
+      session_token: existing.session_token,
+      label: typeof meta.label === "string" ? meta.label : existing.label,
+      scopes: Array.isArray(meta.scopes) ? meta.scopes : existing.scopes,
+      issued_at: typeof meta.issued_at === "string" ? meta.issued_at : existing.issued_at,
+      session_expires_at:
+        typeof meta.session_expires_at === "string"
+          ? meta.session_expires_at
+          : existing.session_expires_at,
+      absolute_expires_at:
+        typeof meta.absolute_expires_at === "string"
+          ? meta.absolute_expires_at
+          : existing.absolute_expires_at,
+    };
+
+    this.writeToStorage(updated);
+    return updated;
+  }
+
+  /**
+   * Revoke session on the server and immediately clear localStorage.
+   * Returns `{ serverRevoked: true }` only when `/auth/panel/logout` succeeds with HTTP 2xx.
+   */
+  async logout(): Promise<PanelLogoutResult> {
+    const token = this.getToken();
+    this.clear();
+    if (!token) return { serverRevoked: true };
+
+    try {
+      const response = await fetch(`${this.authBase}/auth/panel/logout`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Session ${token}`,
+        },
+      });
+      if (response.ok) {
+        return { serverRevoked: true, status: response.status };
+      }
+      return { serverRevoked: false, status: response.status };
+    } catch {
+      // Local token is already cleared; report that server revocation failed.
+      return { serverRevoked: false };
+    }
   }
 }

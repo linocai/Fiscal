@@ -1,23 +1,21 @@
 """Remote HTTP transport for the Fiscal MCP server.
 
-The tool service remains transport-agnostic. This small ASGI boundary accepts
-JSON-RPC over a protected HTTP endpoint so an Agent on another device can use
-the same Fiscal MCP contract as a local stdio client. Nginx owns TLS and public
-rate limiting; this app only handles the MCP request, bearer authentication,
-bounded bodies and optional CORS for the Web console.
+The tool service remains transport-agnostic. This ASGI boundary accepts
+JSON-RPC over a protected HTTP endpoint, handles desktop panel TOTP login/logout/
+session probes and Agent write-window challenges under ``/auth/*``, enforces
+bounded bodies and CORS for the Web console, and never exposes secrets or paths.
 """
 
 from __future__ import annotations
 
-import json
 import importlib
 import ipaddress
+import json
 import os
 import secrets
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
-from .auth import WRITE_WINDOW_KINDS
 from .contracts import Scope
 from .errors import FiscalMCPError
 from .server import MCPServer, build_default_server
@@ -29,8 +27,9 @@ Receive = Callable[[], Awaitable[ASGIMessage]]
 MAX_BODY_BYTES = 1_048_576
 DEFAULT_PATH = "/mcp"
 DEFAULT_HEALTH_PATH = "/health"
-DEFAULT_AUTH_PATH = "/auth/challenges"
+DEFAULT_AUTH_PREFIX = "/auth/"
 DEFAULT_APPROVAL_URL = "https://console.fiscal.linotsai.top/agent/approve"
+NO_STORE_HEADER = (("cache-control", "no-store"),)
 
 
 def _headers(scope: dict[str, Any]) -> dict[str, str]:
@@ -45,13 +44,7 @@ def _header_bytes(values: Iterable[tuple[str, str]]) -> list[tuple[bytes, bytes]
 
 
 class MCPHTTPApplication:
-    """A stateless JSON-RPC-over-HTTP ASGI application.
-
-    The bearer token is copied into the existing MCP ``params._meta`` boundary
-    only for ``tools/call``. It is never written to an audit detail or response.
-    Session IDs are echoed for clients that use the Streamable HTTP convention;
-    authorization remains the bearer token on every request.
-    """
+    """JSON-RPC-over-HTTP + ``/auth/*`` ASGI application."""
 
     def __init__(
         self,
@@ -65,13 +58,21 @@ class MCPHTTPApplication:
     ) -> None:
         self.server = server
         self.path = "/" + path.strip("/") if path.strip("/") else DEFAULT_PATH
-        self.health_path = "/" + health_path.strip("/") if health_path.strip("/") else DEFAULT_HEALTH_PATH
-        self.allowed_origins = frozenset(origin.strip() for origin in allowed_origins if origin.strip())
+        self.health_path = (
+            "/" + health_path.strip("/") if health_path.strip("/") else DEFAULT_HEALTH_PATH
+        )
+        self.allowed_origins = frozenset(
+            origin.strip() for origin in allowed_origins if origin.strip()
+        )
         self.max_body_bytes = max_body_bytes
         self.approval_url = approval_url.rstrip("/")
 
     async def __call__(self, scope: dict[str, Any], receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
+            await self._handle_lifespan(receive, send)
+            return
+        if scope_type != "http":
             return
         request_headers = _headers(scope)
         origin = request_headers.get("origin")
@@ -87,17 +88,22 @@ class MCPHTTPApplication:
                 {
                     "service": "fiscal-mcp",
                     "status": "ok",
-                    "auth_mode": "totp_session",
+                    "auth_mode": "agent_key_and_panel_totp",
                     "totp_configured": bool(sessions and sessions.configured),
-                    "session_idle_seconds": sessions.idle_seconds if sessions else None,
-                    "session_absolute_seconds": sessions.absolute_seconds if sessions else None,
-                    "write_operation_seconds": sessions.operation_seconds if sessions else None,
+                    "state_store": "sqlite",
+                    "panel_idle_seconds": sessions.panel_idle_seconds if sessions else None,
+                    "panel_absolute_seconds": (
+                        sessions.panel_absolute_seconds if sessions else None
+                    ),
+                    "write_window_seconds": sessions.write_window_seconds if sessions else None,
                 },
                 cors=cors,
             )
             return
-        if path.startswith(DEFAULT_AUTH_PATH):
-            await self._handle_auth_route(scope, request_headers, method, path, receive, send, cors)
+        if path.startswith(DEFAULT_AUTH_PREFIX):
+            await self._handle_auth_route(
+                scope, request_headers, method, path, receive, send, cors
+            )
             return
         if path != self.path:
             await self._respond(send, 404, {"error": "not_found"}, cors=cors)
@@ -106,7 +112,13 @@ class MCPHTTPApplication:
             await self._respond(send, 204, None, cors=cors, allow_options=True)
             return
         if method != "POST":
-            await self._respond(send, 405, {"error": "method_not_allowed"}, cors=cors, extra_headers=(("allow", "POST"),))
+            await self._respond(
+                send,
+                405,
+                {"error": "method_not_allowed"},
+                cors=cors,
+                extra_headers=(("allow", "POST"),),
+            )
             return
 
         auth_scheme, token = self._authorization(request_headers.get("authorization"))
@@ -114,9 +126,14 @@ class MCPHTTPApplication:
             await self._respond(
                 send,
                 401,
-                {"error": "unauthorized", "message": "A Fiscal MCP Bearer or Session credential is required."},
+                {
+                    "error": "unauthorized",
+                    "message": "A Fiscal MCP Bearer or Session credential is required.",
+                },
                 cors=cors,
-                extra_headers=(("www-authenticate", 'Bearer realm="fiscal-mcp", Session realm="fiscal-mcp"'),),
+                extra_headers=(
+                    ("www-authenticate", 'Bearer realm="fiscal-mcp", Session realm="fiscal-mcp"'),
+                ),
             )
             await self._drain(receive)
             return
@@ -128,7 +145,9 @@ class MCPHTTPApplication:
             await self._respond(send, 413, {"error": "request_too_large"}, cors=cors)
             return
         except (UnicodeDecodeError, json.JSONDecodeError):
-            await self._respond(send, 400, MCPServer._error(None, -32700, "Invalid JSON."), cors=cors)
+            await self._respond(
+                send, 400, MCPServer._error(None, -32700, "Invalid JSON."), cors=cors
+            )
             return
 
         try:
@@ -139,7 +158,9 @@ class MCPHTTPApplication:
                 401,
                 {"error": error.as_dict()},
                 cors=cors,
-                extra_headers=(("www-authenticate", 'Bearer realm="fiscal-mcp", Session realm="fiscal-mcp"'),),
+                extra_headers=(
+                    ("www-authenticate", 'Bearer realm="fiscal-mcp", Session realm="fiscal-mcp"'),
+                ),
             )
             return
 
@@ -147,14 +168,31 @@ class MCPHTTPApplication:
         if responses is None:
             await self._respond(send, 202, None, cors=cors)
             return
-        result: Any = responses[0] if len(responses) == 1 and not isinstance(payload, list) else responses
+        result: Any = (
+            responses[0] if len(responses) == 1 and not isinstance(payload, list) else responses
+        )
         session_id = self._session_header(payload, request_headers)
         extra = [("mcp-protocol-version", "2024-11-05")]
         if session_id:
             extra.append(("mcp-session-id", session_id))
         await self._respond(send, 200, result, cors=cors, extra_headers=extra)
 
-    async def _handle_payload(self, payload: Any, scheme: str, token: str) -> list[dict[str, Any]] | None:
+    async def _handle_lifespan(self, receive: Receive, send: Send) -> None:
+        while True:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif msg_type == "lifespan.shutdown":
+                try:
+                    await self.server.aclose()
+                finally:
+                    await send({"type": "lifespan.shutdown.complete"})
+                return
+
+    async def _handle_payload(
+        self, payload: Any, scheme: str, token: str
+    ) -> list[dict[str, Any]] | None:
         if isinstance(payload, list):
             if not payload:
                 return [MCPServer._error(None, -32600, "Invalid JSON-RPC request.")]
@@ -182,8 +220,10 @@ class MCPHTTPApplication:
         meta = dict(meta) if isinstance(meta, dict) else {}
         if scheme == "session":
             meta["fiscal_session_token"] = token
+            meta.pop("fiscal_api_key", None)
         else:
             meta["fiscal_api_key"] = token
+            meta.pop("fiscal_session_token", None)
         params["_meta"] = meta
         return {**message, "params": params}
 
@@ -192,7 +232,7 @@ class MCPHTTPApplication:
         if scheme == "session":
             if self.server.sessions is None:
                 raise FiscalMCPError("unauthorized", "Authenticator sessions are not configured.")
-            self.server.sessions.resolve(token)
+            self.server.sessions.resolve_panel_session(token)
         else:
             self.server.service.key_registry.resolve(token)
 
@@ -221,6 +261,26 @@ class MCPHTTPApplication:
             return str(ipaddress.ip_network(f"{address}/64", strict=False))
         return str(address)
 
+    async def _respond_auth(
+        self,
+        send: Send,
+        status: int,
+        value: Any,
+        *,
+        cors: tuple[tuple[str, str], ...],
+        allow_options: bool = False,
+        extra_headers: Iterable[tuple[str, str]] = (),
+    ) -> None:
+        headers = (*NO_STORE_HEADER, *extra_headers)
+        await self._respond(
+            send,
+            status,
+            value,
+            cors=cors,
+            allow_options=allow_options,
+            extra_headers=headers,
+        )
+
     async def _handle_auth_route(
         self,
         scope: dict[str, Any],
@@ -232,38 +292,181 @@ class MCPHTTPApplication:
         cors: tuple[tuple[str, str], ...],
     ) -> None:
         if method == "OPTIONS":
-            await self._respond(send, 204, None, cors=cors, allow_options=True)
+            await self._respond_auth(send, 204, None, cors=cors, allow_options=True)
             return
         sessions = self.server.sessions
         if sessions is None:
-            await self._respond(send, 503, {"error": "totp_unconfigured"}, cors=cors)
+            await self._respond_auth(
+                send,
+                503,
+                {
+                    "error": {
+                        "code": "totp_unconfigured",
+                        "message": "Authenticator approval is not configured.",
+                    }
+                },
+                cors=cors,
+            )
             return
+
         segments = [segment for segment in path.split("/") if segment]
-        if segments == ["auth", "challenges"] and method == "POST":
+
+        # -- Desktop panel auth routes -------------------------------------
+        if segments == ["auth", "panel", "login"]:
+            if method != "POST":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "POST"),),
+                )
+                return
             try:
                 payload = await self._read_json(receive, request_headers.get("content-length"))
-                scheme, token = self._authorization(request_headers.get("authorization"))
-                kind = payload.get("kind", "session")
-                if not isinstance(kind, str):
-                    raise FiscalMCPError("invalid_challenge", "Challenge kind must be session or write_window.")
-                requested_scopes = payload.get("scopes")
-                if requested_scopes is not None and not isinstance(requested_scopes, list):
-                    raise FiscalMCPError("invalid_challenge", "scopes must be an array.")
                 source = self._source(request_headers, scope)
-                if kind in WRITE_WINDOW_KINDS:
-                    if scheme != "session" or token is None:
-                        raise FiscalMCPError("session_required", "A live Session credential is required to open a write window.")
-                    if payload.get("scope", Scope.COMMIT_IMPORTS.value) != Scope.COMMIT_IMPORTS.value:
-                        raise FiscalMCPError("invalid_scope", "Only commit:imports can be opened as a write window.")
-                challenge, poll_token = sessions.create_challenge(
+                result = sessions.panel_login(payload.get("totp"), source=source)
+                await self._respond_auth(send, 200, result, cors=cors)
+            except BodyTooLarge:
+                await self._respond_auth(send, 413, {"error": "request_too_large"}, cors=cors)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                await self._respond_auth(send, 400, {"error": "invalid_json"}, cors=cors)
+            except FiscalMCPError as error:
+                await self._respond_auth(
+                    send, self._auth_status(error), {"error": error.as_dict()}, cors=cors
+                )
+            return
+
+        if segments == ["auth", "panel", "logout"]:
+            if method != "POST":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "POST"),),
+                )
+                return
+            scheme, token = self._authorization(request_headers.get("authorization"))
+            await self._drain(receive)
+            if scheme != "session" or token is None:
+                await self._respond_auth(
+                    send,
+                    401,
+                    {
+                        "error": {
+                            "code": "unauthorized",
+                            "message": "A Fiscal panel Session credential is required.",
+                        }
+                    },
+                    cors=cors,
+                    extra_headers=(("www-authenticate", 'Session realm="fiscal-mcp"'),),
+                )
+                return
+            result = sessions.panel_logout(token)
+            await self._respond_auth(send, 200, result, cors=cors)
+            return
+
+        if segments == ["auth", "panel", "session"]:
+            if method != "GET":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "GET"),),
+                )
+                return
+            scheme, token = self._authorization(request_headers.get("authorization"))
+            if scheme != "session" or token is None:
+                await self._respond_auth(
+                    send,
+                    401,
+                    {
+                        "error": {
+                            "code": "unauthorized",
+                            "message": "A Fiscal panel Session credential is required.",
+                        }
+                    },
+                    cors=cors,
+                    extra_headers=(("www-authenticate", 'Session realm="fiscal-mcp"'),),
+                )
+                return
+            try:
+                result = sessions.panel_session_metadata(token)
+                await self._respond_auth(send, 200, result, cors=cors)
+            except FiscalMCPError as error:
+                await self._respond_auth(
+                    send,
+                    self._auth_status(error),
+                    {"error": error.as_dict()},
+                    cors=cors,
+                    extra_headers=(("www-authenticate", 'Session realm="fiscal-mcp"'),),
+                )
+            return
+
+        # -- Agent write-window challenge routes ---------------------------
+        if segments == ["auth", "challenges"]:
+            if method != "POST":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "POST"),),
+                )
+                return
+            scheme, token = self._authorization(request_headers.get("authorization"))
+            if token is None:
+                await self._drain(receive)
+                await self._respond_auth(
+                    send,
+                    401,
+                    {
+                        "error": {
+                            "code": "unauthorized",
+                            "message": "An Agent Bearer key is required to request a write window.",
+                        }
+                    },
+                    cors=cors,
+                    extra_headers=(("www-authenticate", 'Bearer realm="fiscal-mcp"'),),
+                )
+                return
+            body_read = False
+            try:
+                if scheme == "session":
+                    sessions.resolve_panel_session(token)
+                    raise FiscalMCPError(
+                        "insufficient_scope",
+                        "Read-only panel sessions cannot request a write window.",
+                        {"scope": Scope.STAGE_IMPORTS.value},
+                    )
+                principal = self.server.service.key_registry.resolve(token)
+                if principal.key_kind != "agent":
+                    raise FiscalMCPError(
+                        "insufficient_scope",
+                        "Only the dedicated Agent key can request a write window.",
+                        {"scope": Scope.STAGE_IMPORTS.value},
+                    )
+                body_read = True
+                payload = await self._read_json(receive, request_headers.get("content-length"))
+                kind = payload.get("kind")
+                if payload.get("scope", Scope.COMMIT_IMPORTS.value) != Scope.COMMIT_IMPORTS.value:
+                    raise FiscalMCPError(
+                        "invalid_scope",
+                        "Only commit:imports can be opened as a write window.",
+                    )
+                source = self._source(request_headers, scope)
+                client_label = payload.get("client_label")
+                intent = payload.get("intent", "")
+                challenge, poll_token = sessions.create_write_window_challenge(
+                    principal_fingerprint=principal.fingerprint,
                     kind=kind,
-                    requested_scopes=requested_scopes,
-                    label=str(payload.get("client_label", "agent")),
-                    intent=str(payload.get("intent", "")),
-                    session_token=token if scheme == "session" else None,
+                    label=str(client_label) if client_label is not None else (principal.label or "agent"),
+                    intent=str(intent) if intent is not None else "",
                     source=source,
                 )
-                await self._respond(
+                await self._respond_auth(
                     send,
                     201,
                     {
@@ -277,48 +480,93 @@ class MCPHTTPApplication:
                     cors=cors,
                 )
             except BodyTooLarge:
-                await self._respond(send, 413, {"error": "request_too_large"}, cors=cors)
+                await self._respond_auth(send, 413, {"error": "request_too_large"}, cors=cors)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                await self._respond(send, 400, {"error": "invalid_json"}, cors=cors)
+                await self._respond_auth(send, 400, {"error": "invalid_json"}, cors=cors)
             except FiscalMCPError as error:
-                await self._respond(send, self._auth_status(error), {"error": error.as_dict()}, cors=cors)
+                if not body_read:
+                    await self._drain(receive)
+                status = self._auth_status(error)
+                extra = (
+                    (("www-authenticate", 'Bearer realm="fiscal-mcp"'),) if status == 401 else ()
+                )
+                await self._respond_auth(
+                    send, status, {"error": error.as_dict()}, cors=cors, extra_headers=extra
+                )
             return
-        if segments == ["auth", "challenges", "pending"] and method == "GET":
-            await self._respond(send, 200, {"items": sessions.pending()}, cors=cors)
+
+        if segments == ["auth", "challenges", "pending"]:
+            if method != "GET":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "GET"),),
+                )
+                return
+            await self._respond_auth(send, 200, {"items": sessions.pending()}, cors=cors)
             return
-        if len(segments) == 3 and segments[:2] == ["auth", "challenges"] and segments[2] and method == "GET":
+
+        if len(segments) == 3 and segments[:2] == ["auth", "challenges"] and segments[2]:
+            if method != "GET":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "GET"),),
+                )
+                return
             poll_token = request_headers.get("x-fiscal-poll-token", "")
             try:
                 result = sessions.poll(segments[2], poll_token)
-                await self._respond(send, 200, result, cors=cors)
+                await self._respond_auth(send, 200, result, cors=cors)
             except FiscalMCPError as error:
-                await self._respond(send, self._auth_status(error), {"error": error.as_dict()}, cors=cors)
+                await self._respond_auth(
+                    send, self._auth_status(error), {"error": error.as_dict()}, cors=cors
+                )
             return
-        if len(segments) == 4 and segments[:2] == ["auth", "challenges"] and segments[3] == "approve" and method == "POST":
+
+        if len(segments) == 4 and segments[:2] == ["auth", "challenges"] and segments[3] == "approve":
+            if method != "POST":
+                await self._respond_auth(
+                    send,
+                    405,
+                    {"error": "method_not_allowed"},
+                    cors=cors,
+                    extra_headers=(("allow", "POST"),),
+                )
+                return
             try:
                 payload = await self._read_json(receive, request_headers.get("content-length"))
                 code = payload.get("totp")
                 source = self._source(request_headers, scope)
-                challenge = sessions.approve(segments[2], code, source=source)
-                await self._respond(
+                challenge, write_window_expires_at = sessions.approve(
+                    segments[2], code, source=source
+                )
+                await self._respond_auth(
                     send,
                     200,
                     {
                         "challenge_id": challenge.challenge_id,
                         "status": "approved",
                         "kind": challenge.kind,
-                        "expires_at": challenge.expires_at.isoformat(),
+                        "write_window_expires_at": write_window_expires_at.isoformat(),
                     },
                     cors=cors,
                 )
             except BodyTooLarge:
-                await self._respond(send, 413, {"error": "request_too_large"}, cors=cors)
+                await self._respond_auth(send, 413, {"error": "request_too_large"}, cors=cors)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                await self._respond(send, 400, {"error": "invalid_json"}, cors=cors)
+                await self._respond_auth(send, 400, {"error": "invalid_json"}, cors=cors)
             except FiscalMCPError as error:
-                await self._respond(send, self._auth_status(error), {"error": error.as_dict()}, cors=cors)
+                await self._respond_auth(
+                    send, self._auth_status(error), {"error": error.as_dict()}, cors=cors
+                )
             return
-        await self._respond(send, 404, {"error": "not_found"}, cors=cors)
+
+        await self._respond_auth(send, 404, {"error": "not_found"}, cors=cors)
 
     async def _read_json(self, receive: Receive, content_length: str | None) -> dict[str, Any]:
         raw_body = await self._read_body(receive, content_length)
@@ -331,7 +579,9 @@ class MCPHTTPApplication:
     def _auth_status(error: FiscalMCPError) -> int:
         if error.code in {"unauthorized", "session_required", "session_expired"}:
             return 401
-        if error.code in {"auth_rate_limited", "too_many_pending"}:
+        if error.code == "insufficient_scope":
+            return 403
+        if error.code in {"auth_rate_limited", "too_many_pending", "challenge_locked"}:
             return 429
         if error.code == "totp_reused":
             return 409
@@ -377,7 +627,10 @@ class MCPHTTPApplication:
         if existing:
             return existing[:128]
         messages = payload if isinstance(payload, list) else [payload]
-        if any(isinstance(message, dict) and message.get("method") == "initialize" for message in messages):
+        if any(
+            isinstance(message, dict) and message.get("method") == "initialize"
+            for message in messages
+        ):
             return secrets.token_urlsafe(24)
         return None
 
@@ -386,7 +639,10 @@ class MCPHTTPApplication:
             return ()
         return (
             ("access-control-allow-origin", origin),
-            ("access-control-allow-headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id, X-Fiscal-Poll-Token"),
+            (
+                "access-control-allow-headers",
+                "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id, X-Fiscal-Poll-Token",
+            ),
             ("access-control-allow-methods", "GET, POST, OPTIONS"),
             ("vary", "Origin"),
         )
@@ -401,13 +657,22 @@ class MCPHTTPApplication:
         allow_options: bool = False,
         extra_headers: Iterable[tuple[str, str]] = (),
     ) -> None:
-        body = b"" if value is None else json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        headers = [("content-type", "application/json; charset=utf-8"), ("content-length", str(len(body)))]
+        body = (
+            b""
+            if value is None
+            else json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        headers = [
+            ("content-type", "application/json; charset=utf-8"),
+            ("content-length", str(len(body))),
+        ]
         headers.extend(cors)
         headers.extend(extra_headers)
         if allow_options:
             headers.append(("access-control-max-age", "600"))
-        await send({"type": "http.response.start", "status": status, "headers": _header_bytes(headers)})
+        await send(
+            {"type": "http.response.start", "status": status, "headers": _header_bytes(headers)}
+        )
         await send({"type": "http.response.body", "body": body})
 
 

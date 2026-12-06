@@ -31,6 +31,12 @@ READ_ONLY_POSTS = {
     "/api/v1/transactions/repayment-preview",
     "/api/v1/transactions/category-preview",
     "/api/v1/cash-flow-items/{item_id}/confirm-preview",
+    # Import batch staging operations mutate staging rows only and do not alter ledger
+    # facts or derived reports; only POST /api/v1/import-batches/{batch_id}/commit
+    # advances data_revision.
+    "/api/v1/import-batches",
+    "/api/v1/import-batches/{batch_id}/validate",
+    "/api/v1/import-batches/{batch_id}/ignore",
 }
 
 

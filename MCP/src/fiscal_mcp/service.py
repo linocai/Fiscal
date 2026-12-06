@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping
 
-from .adapter import FiscalBackendAdapter, backend_idempotency_uuid, backend_outcome_known
+from .adapter import (
+    FiscalBackendAdapter,
+    backend_idempotency_uuid,
+    backend_outcome_known,
+    shanghai_now,
+)
 from .auth import ApiKeyRecord, ApiKeyRegistry, TotpSessionRegistry
 from .confirmation import ConfirmationVerifier
 from .contracts import Scope, ToolDefinition, tool_definitions, validate_tool_arguments
-from .errors import FiscalMCPError
+from .errors import FiscalMCPError, invalid_params, missing_scope
 
 
 @dataclass(slots=True)
@@ -101,32 +107,49 @@ class FiscalMCPService:
         principal: ApiKeyRecord | None = None
         try:
             session_based = session_token is not None
+            agent_key_based = False
             if session_based:
                 if self.sessions is None:
                     raise FiscalMCPError("unauthorized", "Authenticator sessions are not configured.")
-                required_scope = None if definition.scope is Scope.COMMIT_IMPORTS else definition.scope
-                session = self.sessions.resolve(session_token, required_scope=required_scope)
+                # Panel sessions are strictly read-only and never open write windows.
+                session = self.sessions.resolve_panel_session(
+                    session_token, required_scope=definition.scope
+                )
                 principal = ApiKeyRecord(
                     session.token_fingerprint,
                     session.scopes,
                     label=session.label,
+                    key_kind="panel",
                     expires_at=session.absolute_expires_at,
                     created_at=session.issued_at,
                 )
             else:
-                principal = self.key_registry.require(api_key, definition.scope)
+                principal = self.key_registry.resolve(api_key)
+                agent_key_based = principal.key_kind == "agent"
+                if agent_key_based:
+                    if definition.scope is not Scope.COMMIT_IMPORTS and definition.scope not in principal.scopes:
+                        raise missing_scope(definition.scope.value)
+                elif definition.scope not in principal.scopes:
+                    raise missing_scope(definition.scope.value)
             values = validate_tool_arguments(name, arguments)
-            if session_based and definition.scope is Scope.COMMIT_IMPORTS:
-                assert self.sessions is not None
-                self.sessions.require_write_window(session_token)
+            if agent_key_based and definition.scope is Scope.COMMIT_IMPORTS:
+                if self.sessions is None:
+                    raise FiscalMCPError(
+                        "totp_unconfigured",
+                        "Authenticator approval is not configured for write operations.",
+                    )
+                assert principal is not None
+                self.sessions.require_write_window(principal.fingerprint)
             if name == "fiscal_commit_import_batch":
-                if session_based:
+                if agent_key_based:
                     values = dict(values)
                     values["confirmation_token"] = self.confirmation_verifier.mint(
                         batch_id=values["batch_id"], expected_version=values["expected_version"]
                     )
                 elif "confirmation_token" not in values:
-                    if principal is not None and principal.label == "owner-break-glass":
+                    if principal is not None and (
+                        principal.key_kind == "break_glass" or principal.label == "owner-break-glass"
+                    ):
                         values = dict(values)
                         values["confirmation_token"] = self.confirmation_verifier.mint(
                             batch_id=values["batch_id"], expected_version=values["expected_version"]
@@ -141,7 +164,7 @@ class FiscalMCPService:
                 details = {"created_id": result.get("id")}
             elif name in {"fiscal_confirm_cash_flow_item", "fiscal_settle_cash_flow_item", "fiscal_cancel_cash_flow_item"}:
                 details = {"item_id": values["item_id"]}
-            elif name == "fiscal_update_transaction":
+            elif name in {"fiscal_update_transaction", "fiscal_void_transaction"}:
                 details = {"transaction_id": values["transaction_id"]}
             elif name == "fiscal_convert_to_installment":
                 details = {"transaction_id": values["transaction_id"], "plan_id": result.get("id")}
@@ -281,6 +304,27 @@ class FiscalMCPService:
             )
         if name == "fiscal_export_report":
             return await self.adapter.export_report(values["period_kind"], values["period"], values["format"])
+        if name == "fiscal_void_transaction":
+            return await self.adapter.void_transaction(values["transaction_id"], values["expected_version"])
+        if name == "fiscal_get_period_drill_down":
+            return await self.adapter.get_period_drill_down(values)
+        if name == "fiscal_list_credit_cycle_transactions":
+            return await self.adapter.list_credit_cycle_transactions(
+                values["cycle_id"],
+                cursor=values.get("cursor"),
+                limit=values["limit"],
+            )
+        if name == "fiscal_get_spending_report":
+            return await self.adapter.get_spending_report(
+                date_from=values.get("date_from"),
+                date_to=values.get("date_to"),
+            )
+        if name == "fiscal_get_installment_liabilities":
+            return await self._get_installment_liabilities(values.get("account_id"))
+        if name == "fiscal_export_transactions":
+            return await self.adapter.export_transactions(values)
+        if name == "fiscal_get_monthly_trend":
+            return await self._get_monthly_trend(values["months"], values.get("end_month"))
         raise FiscalMCPError("unknown_tool", f"Unknown Fiscal MCP tool {name!r}.")
 
 
@@ -309,10 +353,14 @@ class FiscalMCPService:
         return await commit(str(previewed["preview_token"]))
 
     async def _update_transaction(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        """Re-send the current transaction with only title/note/category changed.
+        """Merge edited fields onto the current transaction and clean kind-incompatible references.
 
-        The backend replaces a transaction as a whole; amounts, accounts, dates
-        and credit cycles are copied from the current version so they cannot drift.
+        The backend replaces a transaction as a whole via ``PUT /transactions/{id}``
+        and rejects ``credit_cycle_id`` on non-repayment transactions (even though
+        ``GET /transactions/{id}`` returns an assigned ``credit_cycle_id`` for
+        ``credit_purchase``). Clearing incompatible references here keeps edits
+        consistent while delegating balance/limit/cycle/reimbursement/installment
+        invariants to the backend.
         """
         current = await self.adapter.get_transaction(values["transaction_id"])
         if current.get("version") != values["expected_version"]:
@@ -321,10 +369,139 @@ class FiscalMCPService:
                 "The transaction changed; reload it before editing.",
                 {"current_version": current.get("version"), "expected_version": values["expected_version"]},
             )
+        old_kind = str(current.get("kind") or "")
         payload = {key: current.get(key) for key in TRANSACTION_DRAFT_FIELDS}
-        payload.update({key: values[key] for key in ("title", "note", "category_id") if key in values})
+        for key in TRANSACTION_DRAFT_FIELDS:
+            if key in values:
+                payload[key] = values[key]
+        target_kind = str(payload.get("kind") or "")
+
+        if target_kind != "repayment":
+            if "credit_cycle_id" in values and values["credit_cycle_id"] is not None:
+                raise invalid_params(
+                    "credit_cycle_id is only allowed when kind is repayment",
+                    field="credit_cycle_id",
+                )
+            payload["credit_cycle_id"] = None
+
+        if target_kind in {"income", "expense", "credit_purchase"}:
+            if "destination_account_id" in values and values["destination_account_id"] is not None:
+                raise invalid_params(
+                    "destination_account_id is not allowed for this transaction kind",
+                    field="destination_account_id",
+                )
+            payload["destination_account_id"] = None
+            old_dir = (
+                "income"
+                if old_kind == "income"
+                else ("expense" if old_kind in {"expense", "credit_purchase"} else None)
+            )
+            new_dir = "income" if target_kind == "income" else "expense"
+            if old_kind != target_kind and old_dir != new_dir and "category_id" not in values:
+                payload["category_id"] = None
+        elif target_kind in {"transfer", "repayment", "borrowing"}:
+            if "category_id" in values and values["category_id"] is not None:
+                raise invalid_params(
+                    "category_id is not allowed for transfer, repayment or borrowing",
+                    field="category_id",
+                )
+            payload["category_id"] = None
+            if target_kind == "repayment":
+                if old_kind != "repayment" and "credit_cycle_id" not in values:
+                    payload["credit_cycle_id"] = None
+                elif (
+                    old_kind == "repayment"
+                    and "destination_account_id" in values
+                    and values["destination_account_id"] != current.get("destination_account_id")
+                    and "credit_cycle_id" not in values
+                ):
+                    payload["credit_cycle_id"] = None
+
         payload["expected_version"] = values["expected_version"]
         return await self.adapter.replace_transaction(values["transaction_id"], payload)
+
+    async def _get_installment_liabilities(self, account_id: str | None) -> dict[str, Any]:
+        if account_id:
+            raw = await self.adapter.get_installment_liabilities(account_id)
+            groups = raw.get("groups") if isinstance(raw.get("groups"), list) else []
+            result: dict[str, Any] = {
+                "account_id": raw.get("account_id", account_id),
+                "total_future_scheduled_gross_minor": int(
+                    raw.get("total_future_scheduled_gross_minor", 0)
+                ),
+                "groups": groups,
+            }
+            if "data_revision" in raw:
+                result["data_revision"] = raw["data_revision"]
+            return result
+        debt = await self.adapter.get_debt_report()
+        groups = debt.get("installments") if isinstance(debt.get("installments"), list) else []
+        total = sum(
+            int(group.get("total_scheduled_gross_minor", 0))
+            for group in groups
+            if isinstance(group, Mapping)
+        )
+        result = {
+            "account_id": None,
+            "total_future_scheduled_gross_minor": total,
+            "groups": groups,
+        }
+        if "as_of" in debt:
+            result["as_of"] = debt["as_of"]
+        if "data_revision" in debt:
+            result["data_revision"] = debt["data_revision"]
+        return result
+
+    async def _get_monthly_trend(self, months: int, end_month: str | None) -> dict[str, Any]:
+        resolved_end = end_month or shanghai_now().strftime("%Y-%m")
+        end_year, end_mon = (int(part) for part in resolved_end.split("-"))
+        end_index = end_year * 12 + (end_mon - 1)
+        periods: list[str] = []
+        for offset in range(months - 1, -1, -1):
+            idx = end_index - offset
+            year, mon0 = divmod(idx, 12)
+            if year < 2:
+                raise invalid_params(
+                    "requested month range falls before supported report years",
+                    field="end_month",
+                )
+            periods.append(f"{year:04d}-{mon0 + 1:02d}")
+
+        semaphore = asyncio.Semaphore(MONTHLY_TREND_CONCURRENCY)
+
+        async def fetch(period: str) -> tuple[str, dict[str, Any]]:
+            async with semaphore:
+                return period, await self.adapter.get_monthly_report(period)
+
+        fetched = await asyncio.gather(*(fetch(period) for period in periods))
+        items: list[dict[str, Any]] = []
+        revisions: list[int] = []
+        for period, report in fetched:
+            meta = report.get("meta") if isinstance(report.get("meta"), Mapping) else {}
+            rev = meta.get("data_revision")
+            if rev is None:
+                rev = report.get("data_revision")
+            if isinstance(rev, int) and not isinstance(rev, bool):
+                revisions.append(rev)
+            summary = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
+            items.append(
+                {
+                    "period": period,
+                    **{
+                        key: (int(summary[key]) if summary.get(key) is not None else 0)
+                        for key in MONTHLY_TREND_SUMMARY_FIELDS
+                    },
+                }
+            )
+        unique_revisions = set(revisions)
+        return {
+            "months": months,
+            "start_month": periods[0],
+            "end_month": periods[-1],
+            "data_revision": max(revisions) if revisions else None,
+            "revision_consistent": len(unique_revisions) <= 1,
+            "items": items,
+        }
 
     async def _update_reimbursement(self, values: Mapping[str, Any]) -> dict[str, Any]:
         current = await self.adapter.get_reimbursement(values["claim_id"])
@@ -433,14 +610,45 @@ CYCLE_FIELDS = (
     "period_end",
     "statement_date",
     "due_date",
+    "purchase_minor",
+    "opening_minor",
+    "installment_principal_minor",
+    "installment_fee_minor",
     "amount_due_minor",
     "repaid_minor",
     "remaining_minor",
     "status",
     "is_overdue",
 )
-CATEGORY_FIELDS = ("id", "name", "direction", "parent_id", "aliases", "is_balance_adjustment", "archived_at")
+CATEGORY_FIELDS = (
+    "id",
+    "name",
+    "direction",
+    "parent_id",
+    "icon",
+    "color_hex",
+    "aliases",
+    "examples",
+    "is_balance_adjustment",
+    "sort_order",
+    "archived_at",
+)
 MAX_CYCLE_PAGES = 10
+MONTHLY_TREND_CONCURRENCY = 4
+MONTHLY_TREND_SUMMARY_FIELDS = (
+    "income_minor",
+    "gross_consumption_minor",
+    "merchant_refund_minor",
+    "net_consumption_minor",
+    "expected_reimbursement_minor",
+    "received_reimbursement_minor",
+    "personal_expected_minor",
+    "personal_realized_minor",
+    "net_income_expense_minor",
+    "cash_inflow_minor",
+    "cash_outflow_minor",
+    "cash_net_minor",
+)
 TRANSACTION_DRAFT_FIELDS = (
     "kind",
     "amount_minor",

@@ -23,7 +23,7 @@ from .service import FiscalMCPService
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "fiscal-ledger-mcp"
-SERVER_VERSION = "0.1.0+build60"
+SERVER_VERSION = "2.5.0+build61"
 
 
 class MCPServer:
@@ -77,10 +77,11 @@ class MCPServer:
         meta = params.get("_meta")
         presented_key = self.static_api_key
         session_token = None
-        if isinstance(meta, dict) and isinstance(meta.get("fiscal_api_key"), str):
-            presented_key = meta["fiscal_api_key"]
         if isinstance(meta, dict) and isinstance(meta.get("fiscal_session_token"), str):
             session_token = meta["fiscal_session_token"]
+            presented_key = None
+        elif isinstance(meta, dict) and isinstance(meta.get("fiscal_api_key"), str):
+            presented_key = meta["fiscal_api_key"]
         try:
             result = await self.service.invoke(
                 name,
@@ -107,9 +108,23 @@ class MCPServer:
     def _success(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
+    async def aclose(self) -> None:
+        aclose = getattr(self.service.adapter, "aclose", None)
+        if callable(aclose):
+            await aclose()
+        if self.sessions is not None:
+            self.sessions.close()
+
     @staticmethod
     def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def _env_int(primary: str, default: int, *, fallback: str | None = None) -> int:
+    raw = os.environ.get(primary, "").strip()
+    if not raw and fallback:
+        raw = os.environ.get(fallback, "").strip()
+    return int(raw) if raw else default
 
 
 def build_default_server() -> MCPServer:
@@ -123,21 +138,26 @@ def build_default_server() -> MCPServer:
             batch_path=os.environ.get("FISCAL_BATCH_API_PATH"),
         )
     secret = os.environ.get("FISCAL_MCP_CONFIRMATION_SECRET")
-    session_scopes = [
-        value.strip()
-        for value in os.environ.get(
-            "FISCAL_MCP_SESSION_SCOPES",
-            "read:reports,read:ledger,stage:imports,export:reports",
-        ).split(",")
-        if value.strip()
-    ]
+    state_db = os.environ.get("FISCAL_MCP_STATE_DB", "").strip() or ":memory:"
     sessions = TotpSessionRegistry(
         os.environ.get("FISCAL_MCP_TOTP_SECRET"),
-        default_scopes=session_scopes,
-        idle_seconds=int(os.environ.get("FISCAL_MCP_SESSION_IDLE_SECONDS", "7200")),
-        absolute_seconds=int(os.environ.get("FISCAL_MCP_SESSION_MAX_SECONDS", "28800")),
-        operation_seconds=int(os.environ.get("FISCAL_MCP_OPERATION_SECONDS", "1800")),
-        challenge_seconds=int(os.environ.get("FISCAL_MCP_CHALLENGE_SECONDS", "600")),
+        db_path=state_db,
+        panel_idle_seconds=_env_int(
+            "FISCAL_MCP_PANEL_IDLE_SECONDS",
+            604_800,
+            fallback="FISCAL_MCP_SESSION_IDLE_SECONDS",
+        ),
+        panel_absolute_seconds=_env_int(
+            "FISCAL_MCP_PANEL_MAX_SECONDS",
+            2_592_000,
+            fallback="FISCAL_MCP_SESSION_MAX_SECONDS",
+        ),
+        write_window_seconds=_env_int(
+            "FISCAL_MCP_WRITE_WINDOW_SECONDS",
+            3_600,
+            fallback="FISCAL_MCP_OPERATION_SECONDS",
+        ),
+        challenge_seconds=_env_int("FISCAL_MCP_CHALLENGE_SECONDS", 600),
     )
     service = FiscalMCPService(
         adapter=adapter,
@@ -153,15 +173,18 @@ async def run_stdio(server: MCPServer, *, stdin: TextIO | None = None, stdout: T
 
     input_stream: TextIO = stdin if stdin is not None else sys.stdin
     output_stream: TextIO = stdout if stdout is not None else sys.stdout
-    for line in input_stream:
-        if not line.strip():
-            continue
-        try:
-            message = json.loads(line)
-            response = await server.handle_message(message)
-        except json.JSONDecodeError:
-            response = MCPServer._error(None, -32700, "Invalid JSON.")
-        if response is not None:
-            output_stream.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
-            output_stream.flush()
+    try:
+        for line in input_stream:
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+                response = await server.handle_message(message)
+            except json.JSONDecodeError:
+                response = MCPServer._error(None, -32700, "Invalid JSON.")
+            if response is not None:
+                output_stream.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
+                output_stream.flush()
+    finally:
+        await server.aclose()
 

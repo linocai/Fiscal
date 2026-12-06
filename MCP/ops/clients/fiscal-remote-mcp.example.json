@@ -3,10 +3,16 @@
   "transport": "streamable-http",
   "url": "https://mcp.fiscal.linotsai.top/mcp",
   "discovery": "https://console.fiscal.linotsai.top/.well-known/fiscal-agent.json",
-  "session": {
+  "authorization": "Bearer ${FISCAL_MCP_AGENT_KEY}",
+  "write_window": {
     "challenge": "POST https://mcp.fiscal.linotsai.top/auth/challenges",
+    "body": {
+      "kind": "write_window",
+      "client_label": "my-agent",
+      "intent": "commit validated transactions"
+    },
     "approval_url_from_response": true,
     "poll_header": "X-Fiscal-Poll-Token",
-    "authorization": "Session ${FISCAL_SESSION_TOKEN}"
+    "duration_seconds": 3600
   }
 }

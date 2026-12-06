@@ -1,24 +1,35 @@
 {
   "service": "Fiscal",
+  "version": "2.5.0",
   "protocol": "MCP over Streamable HTTP",
   "human_url": "https://console.fiscal.linotsai.top/agent/",
   "mcp_endpoint": "https://mcp.fiscal.linotsai.top/mcp",
   "auth": {
+    "mode": "agent_key_and_panel_totp",
+    "agent_header": "Authorization: Bearer <FISCAL_MCP_AGENT_KEY>",
+    "agent_scopes": [
+      "read:reports",
+      "read:ledger",
+      "export:reports",
+      "stage:imports"
+    ],
+    "read_and_stage_requires_totp": false,
+    "anonymous_session_challenge_enabled": false,
     "challenge_endpoint": "https://mcp.fiscal.linotsai.top/auth/challenges",
     "approval_url": "https://console.fiscal.linotsai.top/agent/approve/",
     "poll_method": "GET",
     "poll_header": "X-Fiscal-Poll-Token",
-    "session_scheme": "Session",
-    "session_idle_seconds": 7200,
-    "session_absolute_seconds": 28800,
     "challenge_seconds": 600,
     "challenge_request": {
       "method": "POST",
+      "requires_header": "Authorization: Bearer <FISCAL_MCP_AGENT_KEY>",
       "body": {
-        "kind": "session | write_window",
+        "kind": "write_window",
         "client_label": "string (optional)",
-        "intent": "string (optional, shown publicly on the approval page)",
-        "scopes": "array (optional, session only)"
+        "intent": "string (optional, shown publicly on the approval page)"
+      },
+      "disabled_kinds": {
+        "session": "400 session_challenge_disabled"
       },
       "response_fields": [
         "challenge_id",
@@ -27,8 +38,7 @@
         "expires_at",
         "pairing_code",
         "approval_url"
-      ],
-      "write_window_requires_header": "Authorization: Session <session_token>"
+      ]
     },
     "poll_url": "https://mcp.fiscal.linotsai.top/auth/challenges/{challenge_id}",
     "poll_response_fields": [
@@ -37,19 +47,18 @@
       "status (pending|approved)",
       "expires_at",
       "pairing_code",
-      "session_token (session)",
-      "write_window_expires_at (write_window)"
+      "write_window_expires_at (when approved)"
     ],
-    "restart_invalidates_tokens": true,
-    "expired_session": "any /mcp request (initialize, tools/list, ping, tools/call) returns HTTP 401 with error.code=session_expired",
-    "approval_flow": "fixed URL; tell the owner the pairing_code to approve; page lists pending requests via GET /auth/challenges/pending",
+    "restart_invalidates_tokens": false,
+    "state_store": "sqlite",
+    "approval_flow": "fixed URL; tell the owner the pairing_code to approve; page lists pending write_window requests via GET /auth/challenges/pending",
     "write_window": {
       "scope": "commit:imports",
-      "seconds": 1800,
-      "bound_to": "requesting session",
+      "seconds": 3600,
+      "bound_to": "requesting agent key fingerprint",
+      "persisted_across_restarts": true,
       "commit_without_window_error": "write_window_required",
       "covers": [
-        "fiscal_commit_import_batch",
         "fiscal_create_account",
         "fiscal_create_category",
         "fiscal_create_cash_flow_item",
@@ -62,30 +71,42 @@
         "fiscal_cancel_reimbursement_outstanding",
         "fiscal_update_transaction",
         "fiscal_update_reimbursement",
-        "fiscal_convert_to_installment"
-      ],
-      "requires_session_scope": "stage:imports"
+        "fiscal_convert_to_installment",
+        "fiscal_commit_import_batch",
+        "fiscal_void_transaction"
+      ]
     },
-    "pending_limits": {
-      "session_per_source": 2,
-      "session_total": 20,
-      "write_window_per_session": 1
+    "panel_session": {
+      "login_endpoint": "POST https://mcp.fiscal.linotsai.top/auth/panel/login",
+      "logout_endpoint": "POST https://mcp.fiscal.linotsai.top/auth/panel/logout",
+      "session_endpoint": "GET https://mcp.fiscal.linotsai.top/auth/panel/session",
+      "authorization_scheme": "Session",
+      "scopes": [
+        "export:reports",
+        "read:ledger",
+        "read:reports"
+      ],
+      "idle_seconds": 604800,
+      "absolute_seconds": 2592000,
+      "can_open_write_window": false
+    },
+    "rate_limits": {
+      "challenge_create": "5 per 15 minutes per agent key (latest pending replaces previous)",
+      "challenge_max_failed_attempts": 5,
+      "challenge_locked_error": "429 challenge_locked",
+      "challenge_approve_per_source": "5 failed attempts per 5 minutes",
+      "panel_login_per_source": "5 failed attempts per 5 minutes",
+      "panel_login_global": "20 failed attempts per 10 minutes (isolated from write-window approval)"
     },
     "never_ask_user_for_codes": true
   },
-  "session_scopes": [
-    "read:reports",
-    "read:ledger",
-    "stage:imports",
-    "export:reports"
-  ],
   "write_scope": "commit:imports",
-  "write_requires_fresh_totp": "once per 30-minute write window",
+  "write_requires_fresh_totp": "once per 60-minute persistent write window",
   "personal_break_glass_key": "manual_only",
   "security": {
-    "totp": "Google Authenticator compatible 6-digit TOTP; each code is accepted once",
+    "totp": "Google Authenticator compatible 6-digit TOTP; each 30-second code is accepted once (persisted in SQLite)",
     "secrets_in_document": false,
-    "agent_keys": "not_used"
+    "agent_keys": "dedicated_non_commit_key_with_write_window"
   },
   "tools": [
     "fiscal_get_monthly_report",
@@ -117,11 +138,18 @@
     "fiscal_validate_import_batch",
     "fiscal_commit_import_batch",
     "fiscal_ignore_import_batch",
-    "fiscal_export_report"
+    "fiscal_export_report",
+    "fiscal_void_transaction",
+    "fiscal_get_period_drill_down",
+    "fiscal_list_credit_cycle_transactions",
+    "fiscal_get_spending_report",
+    "fiscal_get_installment_liabilities",
+    "fiscal_export_transactions",
+    "fiscal_get_monthly_trend"
   ],
   "amounts": "integer minor units (fen); occurred_at must include a timezone",
   "repayment_cycles": "repayments to fixed-cycle credit accounts require credit_cycle_id from fiscal_list_accounts open_cycles[].cycle_id",
   "cash_flow": "plans start expected; confirm before settle; settle posts the actual amount/time/account to the ledger",
-  "owner_panel": "https://console.fiscal.linotsai.top/ (Authenticator login, read-only session)",
+  "owner_panel": "https://console.fiscal.linotsai.top/ (desktop read-only console, TOTP login, 7d idle / 30d max session)",
   "reimbursements": "one counterparty per claim, one or more expenses with partial amounts; submitted claims become expected inflow; receipts may be partial and post inflow transactions"
 }

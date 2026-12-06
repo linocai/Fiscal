@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
@@ -17,8 +18,8 @@ from typing import Any, Mapping
 
 from .errors import FiscalMCPError, invalid_params
 
-PERIOD_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
-YEAR_RE = re.compile(r"^\d{4}$")
+PERIOD_RE = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
+YEAR_RE = re.compile(r"^[0-9]{4}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MAX_CANDIDATES = 500
 MAX_TEXT_LENGTH = 2_000
@@ -30,11 +31,12 @@ CANDIDATE_PROPERTIES: dict[str, Any] = {
     "occurred_at": {"type": "string", "format": "date-time"},
     "title": {"type": "string", "minLength": 1, "maxLength": 120},
     "note": {"type": ["string", "null"], "maxLength": 500},
-    "account_id": {"type": ["string", "null"]},
-    "category_id": {"type": ["string", "null"]},
-    "destination_account_id": {"type": ["string", "null"]},
+    "account_id": {"type": ["string", "null"], "format": "uuid"},
+    "category_id": {"type": ["string", "null"], "format": "uuid"},
+    "destination_account_id": {"type": ["string", "null"], "format": "uuid"},
     "credit_cycle_id": {
         "type": ["string", "null"],
+        "format": "uuid",
         "description": "Required for repayments to fixed-cycle credit accounts; pick from fiscal_list_accounts open_cycles.",
     },
     "field_confidences": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 10000}},
@@ -60,11 +62,16 @@ ACCOUNT_PROPERTIES: dict[str, Any] = {
 CATEGORY_PROPERTIES: dict[str, Any] = {
     "name": {"type": "string", "minLength": 1, "maxLength": 80},
     "direction": {"type": "string", "enum": ["income", "expense"]},
-    "parent_id": {"type": ["string", "null"]},
+    "parent_id": {"type": ["string", "null"], "format": "uuid"},
     "icon": {"type": "string", "maxLength": 80, "default": "tag"},
     "color_hex": {"type": "string", "pattern": r"^#[0-9A-Fa-f]{6}$", "default": "#6B7280"},
     "aliases": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 20},
     "examples": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 20},
+    "is_balance_adjustment": {
+        "type": "boolean",
+        "default": False,
+        "description": "True for balance-adjustment categories excluded from income/expense reports.",
+    },
 }
 
 
@@ -74,32 +81,32 @@ CASH_FLOW_CREATE_PROPERTIES: dict[str, Any] = {
     "direction": {"type": "string", "enum": ["inflow", "outflow", "transfer"]},
     "planned_amount_minor": {"type": "integer", "minimum": 1, "description": "Integer fen."},
     "expected_date": {"type": "string", "format": "date", "description": "Asia/Shanghai business date."},
-    "account_id": {"type": ["string", "null"]},
-    "destination_account_id": {"type": ["string", "null"], "description": "Transfers only."},
-    "category_id": {"type": ["string", "null"], "description": "Not allowed for transfers."},
+    "account_id": {"type": ["string", "null"], "format": "uuid"},
+    "destination_account_id": {"type": ["string", "null"], "format": "uuid", "description": "Transfers only."},
+    "category_id": {"type": ["string", "null"], "format": "uuid", "description": "Not allowed for transfers."},
     "recurrence": {"type": ["string", "null"], "enum": ["monthly", None]},
     "recurrence_end_date": {"type": ["string", "null"], "format": "date"},
     "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
 }
 CASH_FLOW_SETTLE_PROPERTIES: dict[str, Any] = {
-    "item_id": {"type": "string", "minLength": 1},
+    "item_id": {"type": "string", "format": "uuid"},
     "expected_version": {"type": "integer", "minimum": 1},
     "actual_amount_minor": {"type": "integer", "minimum": 1, "description": "Integer fen actually received or paid."},
     "occurred_at": {"type": "string", "format": "date-time"},
-    "account_id": {"type": "string", "minLength": 1},
-    "destination_account_id": {"type": ["string", "null"]},
-    "category_id": {"type": ["string", "null"]},
+    "account_id": {"type": "string", "format": "uuid"},
+    "destination_account_id": {"type": ["string", "null"], "format": "uuid"},
+    "category_id": {"type": ["string", "null"], "format": "uuid"},
     "title": {"type": ["string", "null"], "maxLength": 120},
     "note": {"type": ["string", "null"], "maxLength": 500},
     "complete_remaining": {"type": "boolean", "default": True, "description": "False keeps the rest of a partially settled plan open."},
     "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
 }
 CASH_FLOW_CONFIRM_PROPERTIES: dict[str, Any] = {
-    "item_id": {"type": "string", "minLength": 1},
+    "item_id": {"type": "string", "format": "uuid"},
     "expected_version": {"type": "integer", "minimum": 1},
 }
 CASH_FLOW_CANCEL_PROPERTIES: dict[str, Any] = {
-    "item_id": {"type": "string", "minLength": 1},
+    "item_id": {"type": "string", "format": "uuid"},
     "expected_version": {"type": "integer", "minimum": 1},
     "scope": {"type": "string", "enum": ["occurrence", "this_and_future"], "default": "occurrence"},
 }
@@ -117,7 +124,7 @@ REIMBURSEMENT_CREATE_PROPERTIES: dict[str, Any] = {
         "items": {
             "type": "object",
             "properties": {
-                "transaction_id": {"type": "string", "minLength": 1},
+                "transaction_id": {"type": "string", "format": "uuid"},
                 "amount_minor": {"type": "integer", "minimum": 1, "description": "Reimbursable fen for this expense; at most its available_minor."},
             },
             "required": ["transaction_id", "amount_minor"],
@@ -128,26 +135,141 @@ REIMBURSEMENT_CREATE_PROPERTIES: dict[str, Any] = {
     "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
 }
 REIMBURSEMENT_RECEIPT_PROPERTIES: dict[str, Any] = {
-    "claim_id": {"type": "string", "minLength": 1},
+    "claim_id": {"type": "string", "format": "uuid"},
     "expected_claim_version": {"type": "integer", "minimum": 1},
     "amount_minor": {"type": "integer", "minimum": 1, "description": "Integer fen actually received."},
     "received_at": {"type": "string", "format": "date-time"},
-    "destination_account_id": {"type": "string", "minLength": 1},
+    "destination_account_id": {"type": "string", "format": "uuid"},
     "title": {"type": "string", "minLength": 1, "maxLength": 120},
     "note": {"type": ["string", "null"], "maxLength": 500},
     "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
 }
 
 
+MANUAL_TRANSACTION_KINDS = (
+    "income",
+    "expense",
+    "transfer",
+    "credit_purchase",
+    "repayment",
+    "borrowing",
+)
+ALL_TRANSACTION_KINDS = (
+    *MANUAL_TRANSACTION_KINDS,
+    "loan_principal",
+    "credit_principal_waiver",
+    "credit_fee_refund",
+    "credit_settlement_fee",
+    "installment_fee",
+    "installment_refund",
+    "reimbursement_receipt",
+)
+TRANSACTION_SOURCES = (
+    "manual",
+    "system",
+    "ai_text",
+    "ocr",
+    "legacy_import",
+    "cash_flow",
+    "statement_import",
+)
+TRANSACTION_CLASSIFICATIONS = ("all", "categorized", "uncategorized")
+
+LEDGER_FILTER_PROPERTIES: dict[str, Any] = {
+    "date_from": {"type": "string", "format": "date"},
+    "date_to": {"type": "string", "format": "date"},
+    "amount_min_minor": {"type": "integer", "minimum": 1},
+    "amount_max_minor": {"type": "integer", "minimum": 1},
+    "category_id": {"type": "string", "format": "uuid"},
+    "account_id": {"type": "string", "format": "uuid"},
+    "query": {"type": "string", "maxLength": 120},
+    "kind": {"type": "string", "enum": list(ALL_TRANSACTION_KINDS)},
+    "source": {"type": "string", "enum": list(TRANSACTION_SOURCES)},
+    "include_voided": {"type": "boolean", "default": False},
+    "classification": {
+        "type": "string",
+        "enum": list(TRANSACTION_CLASSIFICATIONS),
+        "default": "all",
+    },
+}
+
 TRANSACTION_UPDATE_PROPERTIES: dict[str, Any] = {
-    "transaction_id": {"type": "string", "minLength": 1},
+    "transaction_id": {"type": "string", "format": "uuid"},
     "expected_version": {"type": "integer", "minimum": 1},
+    "kind": {"type": "string", "enum": list(MANUAL_TRANSACTION_KINDS)},
+    "amount_minor": {"type": "integer", "minimum": 1},
+    "occurred_at": {
+        "type": "string",
+        "format": "date-time",
+        "description": "Timezone-aware ISO date-time.",
+    },
     "title": {"type": "string", "minLength": 1, "maxLength": 120},
     "note": {"type": ["string", "null"], "maxLength": 500, "description": "null clears the note."},
-    "category_id": {"type": ["string", "null"]},
+    "account_id": {"type": "string", "format": "uuid"},
+    "category_id": {"type": ["string", "null"], "format": "uuid"},
+    "destination_account_id": {"type": ["string", "null"], "format": "uuid"},
+    "credit_cycle_id": {"type": ["string", "null"], "format": "uuid"},
+}
+TRANSACTION_VOID_PROPERTIES: dict[str, Any] = {
+    "transaction_id": {"type": "string", "format": "uuid"},
+    "expected_version": {"type": "integer", "minimum": 1},
+}
+REIMBURSEMENT_LIST_PROPERTIES: dict[str, Any] = {
+    "status": {
+        "type": "string",
+        "enum": [
+            "draft",
+            "pending",
+            "partial_received",
+            "received",
+            "cancelled",
+            "partially_received_cancelled",
+        ],
+    },
+    "query": {"type": "string", "maxLength": 120},
+    "expense_transaction_id": {"type": "string", "format": "uuid"},
+    "include_archived": {"type": "boolean", "default": False},
+    "include_voided": {"type": "boolean", "default": False},
+    "cursor": {"type": ["string", "null"], "minLength": 1},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+}
+PERIOD_DRILL_DOWN_PROPERTIES: dict[str, Any] = {
+    "period_kind": {"type": "string", "enum": ["month", "year"]},
+    "period": {"type": "string", "description": "YYYY-MM for month, YYYY for year."},
+    "expected_data_revision": {"type": "integer", "minimum": 0},
+    "category_id": {"type": ["string", "null"], "format": "uuid"},
+    "account_id": {"type": ["string", "null"], "format": "uuid"},
+    "merchant_id": {"type": ["string", "null"], "format": "uuid"},
+    "source": {"type": ["string", "null"], "enum": [*TRANSACTION_SOURCES, None]},
+    "cursor": {"type": ["string", "null"], "minLength": 1},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+}
+CREDIT_CYCLE_TRANSACTIONS_PROPERTIES: dict[str, Any] = {
+    "cycle_id": {"type": "string", "format": "uuid"},
+    "cursor": {"type": ["string", "null"], "minLength": 1},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+}
+SPENDING_REPORT_PROPERTIES: dict[str, Any] = {
+    "date_from": {"type": "string", "format": "date"},
+    "date_to": {"type": "string", "format": "date"},
+}
+INSTALLMENT_LIABILITIES_PROPERTIES: dict[str, Any] = {
+    "account_id": {
+        "type": ["string", "null"],
+        "format": "uuid",
+        "description": "Optional credit account ID; omit to aggregate across all credit accounts.",
+    },
+}
+MONTHLY_TREND_PROPERTIES: dict[str, Any] = {
+    "months": {"type": "integer", "minimum": 1, "maximum": 24, "default": 12},
+    "end_month": {
+        "type": "string",
+        "pattern": r"^\d{4}-(0[1-9]|1[0-2])$",
+        "description": "Ending YYYY-MM month (inclusive); defaults to current Asia/Shanghai month.",
+    },
 }
 REIMBURSEMENT_UPDATE_PROPERTIES: dict[str, Any] = {
-    "claim_id": {"type": "string", "minLength": 1},
+    "claim_id": {"type": "string", "format": "uuid"},
     "expected_version": {"type": "integer", "minimum": 1},
     "title": {"type": "string", "minLength": 1, "maxLength": 120},
     "counterparty_name": {"type": "string", "minLength": 1, "maxLength": 120},
@@ -166,14 +288,14 @@ REIMBURSEMENT_UPDATE_PROPERTIES: dict[str, Any] = {
 # Copied from Backend InstallmentPlanStatus. The gateway does not interpret them.
 INSTALLMENT_PLAN_STATUSES = ("active", "completed", "settled_early", "partially_cancelled", "cancelled")
 INSTALLMENT_LIST_PROPERTIES: dict[str, Any] = {
-    "plan_id": {"type": "string", "minLength": 1, "description": "Return this plan, including its periods, instead of a page."},
-    "account_id": {"type": "string", "minLength": 1},
+    "plan_id": {"type": "string", "format": "uuid", "description": "Return this plan, including its periods, instead of a page."},
+    "account_id": {"type": "string", "format": "uuid"},
     "status": {"type": "string", "enum": list(INSTALLMENT_PLAN_STATUSES)},
     "cursor": {"type": "string", "minLength": 1},
     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
 }
 INSTALLMENT_CONVERT_PROPERTIES: dict[str, Any] = {
-    "transaction_id": {"type": "string", "minLength": 1, "description": "Posted credit purchase to convert."},
+    "transaction_id": {"type": "string", "format": "uuid", "description": "Posted credit purchase to convert."},
     "installment_count": {"type": "integer", "minimum": 2, "maximum": 60},
     "start_statement_date": {
         "type": "string",
@@ -186,7 +308,7 @@ INSTALLMENT_CONVERT_PROPERTIES: dict[str, Any] = {
         "default": 0,
         "description": "Integer fen. Zero forbids fee fields; a positive fee requires fee_category_id and fee_occurred_at.",
     },
-    "fee_category_id": {"type": "string", "minLength": 1},
+    "fee_category_id": {"type": "string", "format": "uuid"},
     "fee_occurred_at": {"type": "string", "format": "date-time", "description": "Timezone-aware time the fee occurred."},
     "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
 }
@@ -302,7 +424,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             Scope.READ_LEDGER,
             _object_schema(
                 {
-                    "account_id": {"type": "string"},
+                    "account_id": {"type": "string", "format": "uuid"},
                     "month": {"type": "string", "pattern": r"^\d{4}-(0[1-9]|1[0-2])$"},
                 },
                 [],
@@ -342,16 +464,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             "fiscal_list_reimbursements",
             "List reimbursement claims with counterparty, claimed/received/outstanding amounts, expenses and status.",
             Scope.READ_LEDGER,
-            _object_schema(
-                {
-                    "status": {"type": "string", "enum": ["draft", "pending", "partial_received", "received", "cancelled", "partially_received_cancelled"]},
-                    "query": {"type": "string", "maxLength": 120},
-                    "expense_transaction_id": {"type": "string"},
-                    "include_archived": {"type": "boolean", "default": False},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-                },
-                [],
-            ),
+            _object_schema(REIMBURSEMENT_LIST_PROPERTIES, []),
         ),
         ToolDefinition(
             "fiscal_list_reimbursable_expenses",
@@ -377,7 +490,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             "fiscal_submit_reimbursement",
             "Submit a draft reimbursement so its outstanding refund appears in planned cash flow. Requires an open write window.",
             Scope.COMMIT_IMPORTS,
-            _object_schema({"claim_id": {"type": "string", "minLength": 1}, "expected_version": {"type": "integer", "minimum": 1}}, ["claim_id", "expected_version"]),
+            _object_schema({"claim_id": {"type": "string", "format": "uuid"}, "expected_version": {"type": "integer", "minimum": 1}}, ["claim_id", "expected_version"]),
         ),
         ToolDefinition(
             "fiscal_record_reimbursement_receipt",
@@ -390,13 +503,13 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             "Give up the unpaid remainder of a claim; amounts already received stay. Requires an open write window.",
             Scope.COMMIT_IMPORTS,
             _object_schema(
-                {"claim_id": {"type": "string", "minLength": 1}, "expected_version": {"type": "integer", "minimum": 1}, "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128}},
+                {"claim_id": {"type": "string", "format": "uuid"}, "expected_version": {"type": "integer", "minimum": 1}, "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128}},
                 ["claim_id", "expected_version", "idempotency_key"],
             ),
         ),
         ToolDefinition(
             "fiscal_update_transaction",
-            "Edit a posted transaction's title, note or category; amounts, accounts and dates stay unchanged. Requires an open write window.",
+            "Edit a posted manual transaction (kind, amount_minor, occurred_at, title, note, account_id, category_id, destination_account_id, credit_cycle_id); incompatible references are cleared automatically on kind switches and backend invariants apply. Requires an open write window.",
             Scope.COMMIT_IMPORTS,
             _object_schema(TRANSACTION_UPDATE_PROPERTIES, ["transaction_id", "expected_version"]),
         ),
@@ -416,7 +529,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             "fiscal_check_installment",
             "Check whether a posted credit purchase can be converted to installments. Eligible only when that purchase's statement date has not arrived and the cycle has no repayment or waiver after the purchase. Only a start_options entry with eligible=true may be used as start_statement_date.",
             Scope.READ_LEDGER,
-            _object_schema({"transaction_id": {"type": "string", "minLength": 1}}, ["transaction_id"]),
+            _object_schema({"transaction_id": {"type": "string", "format": "uuid"}}, ["transaction_id"]),
         ),
         ToolDefinition(
             "fiscal_convert_to_installment",
@@ -429,17 +542,11 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
         ),
         ToolDefinition(
             "fiscal_search_ledger",
-            "Search posted Fiscal ledger transactions with pagination.",
+            "Search posted Fiscal ledger transactions with cursor pagination and kind/source/classification/voided filters.",
             Scope.READ_LEDGER,
             _object_schema(
                 {
-                    "date_from": {"type": "string", "format": "date"},
-                    "date_to": {"type": "string", "format": "date"},
-                    "amount_min_minor": {"type": "integer", "minimum": 1},
-                    "amount_max_minor": {"type": "integer", "minimum": 1},
-                    "category_id": {"type": "string"},
-                    "account_id": {"type": "string"},
-                    "query": {"type": "string", "maxLength": 120},
+                    **LEDGER_FILTER_PROPERTIES,
                     "cursor": {"type": ["string", "null"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
                 },
@@ -472,7 +579,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             "fiscal_get_import_batch",
             "Read a staged import batch, its candidates, validation and available actions.",
             Scope.STAGE_IMPORTS,
-            _object_schema({"batch_id": {"type": "string", "minLength": 1}}, ["batch_id"]),
+            _object_schema({"batch_id": {"type": "string", "format": "uuid"}}, ["batch_id"]),
         ),
         ToolDefinition(
             "fiscal_validate_import_batch",
@@ -480,7 +587,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             Scope.STAGE_IMPORTS,
             _object_schema(
                 {
-                    "batch_id": {"type": "string", "minLength": 1},
+                    "batch_id": {"type": "string", "format": "uuid"},
                     "expected_version": {"type": "integer", "minimum": 1},
                 },
                 ["batch_id", "expected_version"],
@@ -492,7 +599,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             Scope.COMMIT_IMPORTS,
             _object_schema(
                 {
-                    "batch_id": {"type": "string", "minLength": 1},
+                    "batch_id": {"type": "string", "format": "uuid"},
                     "expected_version": {"type": "integer", "minimum": 1},
                     "confirmation_token": {"type": "string", "minLength": 16, "maxLength": 512, "description": "Legacy manual credential; TOTP sessions leave this out."},
                     "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
@@ -506,7 +613,7 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
             Scope.STAGE_IMPORTS,
             _object_schema(
                 {
-                    "batch_id": {"type": "string", "minLength": 1},
+                    "batch_id": {"type": "string", "format": "uuid"},
                     "expected_version": {"type": "integer", "minimum": 1},
                     "reason": {"type": "string", "maxLength": 240},
                 },
@@ -526,6 +633,51 @@ def tool_definitions() -> tuple[ToolDefinition, ...]:
                 ["period_kind", "period", "format"],
             ),
         ),
+        ToolDefinition(
+            "fiscal_void_transaction",
+            "Void a posted transaction (soft delete) with expected_version optimistic locking; backend enforces reimbursement, installment and balance invariants. Requires an open write window.",
+            Scope.COMMIT_IMPORTS,
+            _object_schema(TRANSACTION_VOID_PROPERTIES, ["transaction_id", "expected_version"]),
+        ),
+        ToolDefinition(
+            "fiscal_get_period_drill_down",
+            "Drill down into transactions behind a monthly or yearly report at a pinned expected_data_revision, optionally filtered by category, account, merchant or source.",
+            Scope.READ_REPORTS,
+            _object_schema(
+                PERIOD_DRILL_DOWN_PROPERTIES,
+                ["period_kind", "period", "expected_data_revision"],
+            ),
+        ),
+        ToolDefinition(
+            "fiscal_list_credit_cycle_transactions",
+            "List transactions belonging to one credit card billing cycle with cursor pagination.",
+            Scope.READ_LEDGER,
+            _object_schema(CREDIT_CYCLE_TRANSACTIONS_PROPERTIES, ["cycle_id"]),
+        ),
+        ToolDefinition(
+            "fiscal_get_spending_report",
+            "Read hierarchical category spending breakdown (with parent/child categories, real color_hex and icons) and dual-basis daily spending trend for an optional date range.",
+            Scope.READ_REPORTS,
+            _object_schema(SPENDING_REPORT_PROPERTIES, []),
+        ),
+        ToolDefinition(
+            "fiscal_get_installment_liabilities",
+            "Read future scheduled monthly installment principal and fee liabilities for one credit account or aggregated across all credit accounts.",
+            Scope.READ_LEDGER,
+            _object_schema(INSTALLMENT_LIABILITIES_PROPERTIES, []),
+        ),
+        ToolDefinition(
+            "fiscal_export_transactions",
+            "Export filtered ledger transactions as base64-encoded CSV with an Asia/Shanghai filename and data_revision.",
+            Scope.EXPORT_REPORTS,
+            _object_schema(LEDGER_FILTER_PROPERTIES, []),
+        ),
+        ToolDefinition(
+            "fiscal_get_monthly_trend",
+            "Read the last N monthly report summaries (default 12, max 24) in chronological order without recomputing figures.",
+            Scope.READ_REPORTS,
+            _object_schema(MONTHLY_TREND_PROPERTIES, []),
+        ),
     )
 
 
@@ -543,6 +695,31 @@ def _required_str(values: Mapping[str, Any], key: str, *, max_length: int = 512)
     if len(value) > max_length:
         raise invalid_params(f"{key} exceeds {max_length} characters", field=key)
     return value
+
+
+def parse_uuid(value: Any, *, field: str) -> str:
+    """Strictly parse a canonical 8-4-4-4-12 UUID string and return lowercase str."""
+    if not isinstance(value, str) or not value.isascii():
+        raise invalid_params(f"{field} must be a valid UUID", field=field)
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as exc:
+        raise invalid_params(f"{field} must be a valid UUID", field=field) from exc
+    normalized = str(parsed)
+    if value.lower() != normalized:
+        raise invalid_params(f"{field} must be a valid UUID", field=field)
+    return normalized
+
+
+def _required_uuid(values: Mapping[str, Any], field: str, *, error_field: str | None = None) -> str:
+    return parse_uuid(values.get(field), field=error_field or field)
+
+
+def _optional_uuid(values: Mapping[str, Any], field: str, *, error_field: str | None = None) -> str | None:
+    value = values.get(field)
+    if value is None:
+        return None
+    return parse_uuid(value, field=error_field or field)
 
 
 def _positive_int(values: Mapping[str, Any], key: str, *, required: bool = False) -> int | None:
@@ -592,8 +769,8 @@ def _validate_candidate(value: Any, index: int) -> dict[str, Any]:
     if parsed_occurred_at.tzinfo is None or parsed_occurred_at.utcoffset() is None:
         raise invalid_params("occurred_at must include a timezone", field=f"candidates[{index}].occurred_at")
     for key in ("account_id", "category_id", "destination_account_id", "credit_cycle_id"):
-        if candidate.get(key) is not None:
-            _required_str(candidate, key, max_length=120)
+        if (parsed_id := _optional_uuid(candidate, key, error_field=f"candidates[{index}].{key}")) is not None:
+            candidate[key] = parsed_id
     if candidate.get("note") is not None:
         _required_str(candidate, "note", max_length=500)
     confidences = candidate.get("field_confidences")
@@ -643,18 +820,24 @@ def _validate_account(values: Mapping[str, Any]) -> dict[str, Any]:
 
 def _validate_category(values: Mapping[str, Any]) -> dict[str, Any]:
     _reject_unknown(values, CATEGORY_PROPERTIES)
+    is_balance_adjustment = values.get("is_balance_adjustment", False)
+    if not isinstance(is_balance_adjustment, bool):
+        raise invalid_params(
+            "is_balance_adjustment must be a boolean", field="is_balance_adjustment"
+        )
     result: dict[str, Any] = {
         "name": _required_str(values, "name", max_length=80),
         "icon": values.get("icon") or "tag",
         "color_hex": values.get("color_hex") or "#6B7280",
         "aliases": values.get("aliases") or [],
         "examples": values.get("examples") or [],
+        "is_balance_adjustment": is_balance_adjustment,
     }
     if values.get("direction") not in {"income", "expense"}:
         raise invalid_params("direction must be income or expense", field="direction")
     result["direction"] = values["direction"]
-    if values.get("parent_id") is not None:
-        result["parent_id"] = _required_str(values, "parent_id", max_length=120)
+    if (parent_id := _optional_uuid(values, "parent_id")) is not None:
+        result["parent_id"] = parent_id
     if not isinstance(result["icon"], str) or len(result["icon"]) > 80:
         raise invalid_params("icon must be at most 80 characters", field="icon")
     if not isinstance(result["color_hex"], str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", result["color_hex"]):
@@ -688,10 +871,10 @@ def _validate_cash_flow_create(values: Mapping[str, Any]) -> dict[str, Any]:
     if values.get("recurrence") not in {None, "monthly"}:
         raise invalid_params("recurrence must be monthly", field="recurrence")
     for key in ("account_id", "destination_account_id", "category_id"):
-        if values.get(key) is not None:
-            _required_str(values, key, max_length=120)
+        if (parsed_id := _optional_uuid(values, key)) is not None:
+            result[key] = parsed_id
     if values.get("note") is not None:
-        _required_str(values, "note", max_length=500)
+        result["note"] = _required_str(values, "note", max_length=500)
     result["idempotency_key"] = _idempotency_key(values)
     return result
 
@@ -699,10 +882,10 @@ def _validate_cash_flow_create(values: Mapping[str, Any]) -> dict[str, Any]:
 def _validate_cash_flow_settle(values: Mapping[str, Any]) -> dict[str, Any]:
     _reject_unknown(values, CASH_FLOW_SETTLE_PROPERTIES)
     result = {key: values[key] for key in CASH_FLOW_SETTLE_PROPERTIES if values.get(key) is not None}
-    result["item_id"] = _required_str(values, "item_id", max_length=120)
+    result["item_id"] = _required_uuid(values, "item_id")
     _positive_int(values, "expected_version", required=True)
     _positive_int(values, "actual_amount_minor", required=True)
-    result["account_id"] = _required_str(values, "account_id", max_length=120)
+    result["account_id"] = _required_uuid(values, "account_id")
     occurred_at = _required_str(values, "occurred_at", max_length=64)
     try:
         parsed = datetime.fromisoformat(occurred_at.replace("Z", "+00:00"))
@@ -712,9 +895,12 @@ def _validate_cash_flow_settle(values: Mapping[str, Any]) -> dict[str, Any]:
         raise invalid_params("occurred_at must include a timezone", field="occurred_at")
     if "complete_remaining" in values and not isinstance(values["complete_remaining"], bool):
         raise invalid_params("complete_remaining must be a boolean", field="complete_remaining")
-    for key in ("destination_account_id", "category_id", "title", "note"):
+    for key in ("destination_account_id", "category_id"):
+        if (parsed_id := _optional_uuid(values, key)) is not None:
+            result[key] = parsed_id
+    for key in ("title", "note"):
         if values.get(key) is not None:
-            _required_str(values, key, max_length=500 if key == "note" else 120)
+            result[key] = _required_str(values, key, max_length=500 if key == "note" else 120)
     result["idempotency_key"] = _idempotency_key(values)
     return result
 
@@ -749,7 +935,14 @@ def _validate_reimbursement_create(values: Mapping[str, Any]) -> dict[str, Any]:
         amount = expense.get("amount_minor")
         if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1:
             raise invalid_params("amount_minor must be a positive integer in fen", field=f"expenses[{index}].amount_minor")
-        normalized.append({"transaction_id": _required_str(expense, "transaction_id", max_length=120), "amount_minor": amount})
+        normalized.append(
+            {
+                "transaction_id": _required_uuid(
+                    expense, "transaction_id", error_field=f"expenses[{index}].transaction_id"
+                ),
+                "amount_minor": amount,
+            }
+        )
     submit = values.get("submit", True)
     if not isinstance(submit, bool):
         raise invalid_params("submit must be a boolean", field="submit")
@@ -770,11 +963,11 @@ def _validate_reimbursement_create(values: Mapping[str, Any]) -> dict[str, Any]:
 def _validate_reimbursement_receipt(values: Mapping[str, Any]) -> dict[str, Any]:
     _reject_unknown(values, REIMBURSEMENT_RECEIPT_PROPERTIES)
     result: dict[str, Any] = {
-        "claim_id": _required_str(values, "claim_id", max_length=120),
+        "claim_id": _required_uuid(values, "claim_id"),
         "expected_claim_version": _positive_int(values, "expected_claim_version", required=True),
         "amount_minor": _positive_int(values, "amount_minor", required=True),
         "received_at": _aware_datetime(values, "received_at"),
-        "destination_account_id": _required_str(values, "destination_account_id", max_length=120),
+        "destination_account_id": _required_uuid(values, "destination_account_id"),
         "title": _required_str(values, "title", max_length=120),
         "idempotency_key": _idempotency_key(values),
     }
@@ -797,7 +990,7 @@ def _validate_installment_convert(values: Mapping[str, Any]) -> dict[str, Any]:
     fee = values.get("total_fee_minor", 0)
     if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
         raise invalid_params("total_fee_minor must be an integer >= 0", field="total_fee_minor")
-    category = _required_str(values, "fee_category_id", max_length=120) if values.get("fee_category_id") is not None else None
+    category = _optional_uuid(values, "fee_category_id")
     occurred = _aware_datetime(values, "fee_occurred_at") if values.get("fee_occurred_at") is not None else None
     if fee > 0 and (category is None or occurred is None):
         raise invalid_params(
@@ -810,7 +1003,7 @@ def _validate_installment_convert(values: Mapping[str, Any]) -> dict[str, Any]:
             field="total_fee_minor",
         )
     result: dict[str, Any] = {
-        "transaction_id": _required_str(values, "transaction_id", max_length=120),
+        "transaction_id": _required_uuid(values, "transaction_id"),
         "installment_count": count,
         "start_statement_date": start,
         "total_fee_minor": fee,
@@ -819,6 +1012,71 @@ def _validate_installment_convert(values: Mapping[str, Any]) -> dict[str, Any]:
     if fee > 0:
         result["fee_category_id"] = category
         result["fee_occurred_at"] = occurred
+    return result
+
+
+def _validate_ledger_filters(values: Mapping[str, Any], *, allow_pagination: bool) -> dict[str, Any]:
+    allowed: dict[str, Any] = dict(LEDGER_FILTER_PROPERTIES)
+    if allow_pagination:
+        allowed["cursor"] = {"type": ["string", "null"]}
+        allowed["limit"] = {"type": "integer"}
+    _reject_unknown(values, allowed)
+    result: dict[str, Any] = {}
+    for key in ("date_from", "date_to"):
+        if (value := _optional_date(values, key)) is not None:
+            result[key] = value
+    if "date_from" in result and "date_to" in result and result["date_from"] > result["date_to"]:
+        raise invalid_params("date_from must not be after date_to", field="date_from")
+    for key in ("amount_min_minor", "amount_max_minor"):
+        value = _positive_int(values, key)
+        if value is not None:
+            result[key] = value
+    if (
+        "amount_min_minor" in result
+        and "amount_max_minor" in result
+        and result["amount_min_minor"] > result["amount_max_minor"]
+    ):
+        raise invalid_params(
+            "amount_min_minor must not exceed amount_max_minor", field="amount_min_minor"
+        )
+    for key in ("category_id", "account_id"):
+        if (parsed_id := _optional_uuid(values, key)) is not None:
+            result[key] = parsed_id
+    if values.get("query") is not None:
+        query = values["query"]
+        if not isinstance(query, str):
+            raise invalid_params("query must be a string", field="query")
+        if len(query) > 120:
+            raise invalid_params("query exceeds 120 characters", field="query")
+        result["query"] = query
+    if values.get("kind") is not None:
+        if values["kind"] not in ALL_TRANSACTION_KINDS:
+            raise invalid_params("kind is unsupported", field="kind")
+        result["kind"] = values["kind"]
+    if values.get("source") is not None:
+        if values["source"] not in TRANSACTION_SOURCES:
+            raise invalid_params("source is unsupported", field="source")
+        result["source"] = values["source"]
+    if "include_voided" in values and values["include_voided"] is not None:
+        if not isinstance(values["include_voided"], bool):
+            raise invalid_params("include_voided must be a boolean", field="include_voided")
+        result["include_voided"] = values["include_voided"]
+    if values.get("classification") is not None:
+        if values["classification"] not in TRANSACTION_CLASSIFICATIONS:
+            raise invalid_params(
+                "classification must be all, categorized or uncategorized",
+                field="classification",
+            )
+        result["classification"] = values["classification"]
+    if allow_pagination:
+        if values.get("cursor") is not None:
+            if not isinstance(values["cursor"], str):
+                raise invalid_params("cursor must be a string", field="cursor")
+            result["cursor"] = values["cursor"]
+        limit = values.get("limit", 50)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise invalid_params("limit must be between 1 and 100", field="limit")
+        result["limit"] = limit
     return result
 
 
@@ -849,8 +1107,8 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
         return listing
     if name == "fiscal_list_cash_flow_items":
         listing: dict[str, Any] = {}
-        if values.get("account_id") is not None:
-            listing["account_id"] = _required_str(values, "account_id", max_length=120)
+        if (account_id := _optional_uuid(values, "account_id")) is not None:
+            listing["account_id"] = account_id
         if values.get("month") is not None:
             month = _required_str(values, "month", max_length=7)
             if not PERIOD_RE.fullmatch(month):
@@ -870,25 +1128,36 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
         # The backend confirms one occurrence only; there is no series scope.
         _reject_unknown(values, CASH_FLOW_CONFIRM_PROPERTIES)
         expected = _positive_int(values, "expected_version", required=True)
-        return {"item_id": _required_str(values, "item_id", max_length=120), "expected_version": expected, "scope": "occurrence"}
+        return {"item_id": _required_uuid(values, "item_id"), "expected_version": expected, "scope": "occurrence"}
     if name == "fiscal_cancel_cash_flow_item":
         _reject_unknown(values, CASH_FLOW_CANCEL_PROPERTIES)
         scope = values.get("scope", "occurrence")
         if scope not in {"occurrence", "this_and_future"}:
             raise invalid_params("scope must be occurrence or this_and_future", field="scope")
         expected = _positive_int(values, "expected_version", required=True)
-        return {"item_id": _required_str(values, "item_id", max_length=120), "expected_version": expected, "scope": scope}
+        return {"item_id": _required_uuid(values, "item_id"), "expected_version": expected, "scope": scope}
     if name == "fiscal_list_reimbursements":
-        listing: dict[str, Any] = {"limit": _bounded_limit(values), "include_archived": values.get("include_archived", False)}
+        _reject_unknown(values, REIMBURSEMENT_LIST_PROPERTIES)
+        listing: dict[str, Any] = {
+            "limit": _bounded_limit(values),
+            "include_archived": values.get("include_archived", False),
+        }
         if not isinstance(listing["include_archived"], bool):
             raise invalid_params("include_archived must be a boolean", field="include_archived")
+        if "include_voided" in values and values["include_voided"] is not None:
+            if not isinstance(values["include_voided"], bool):
+                raise invalid_params("include_voided must be a boolean", field="include_voided")
+            listing["include_voided"] = values["include_voided"]
         if values.get("status") is not None:
             if values["status"] not in {"draft", "pending", "partial_received", "received", "cancelled", "partially_received_cancelled"}:
                 raise invalid_params("status is unsupported", field="status")
             listing["status"] = values["status"]
-        for key in ("query", "expense_transaction_id"):
-            if values.get(key) is not None:
-                listing[key] = _required_str(values, key, max_length=120)
+        if values.get("query") is not None:
+            listing["query"] = _required_str(values, "query", max_length=120)
+        if (expense_tx_id := _optional_uuid(values, "expense_transaction_id")) is not None:
+            listing["expense_transaction_id"] = expense_tx_id
+        if values.get("cursor") is not None:
+            listing["cursor"] = _required_str(values, "cursor", max_length=512)
         return listing
     if name == "fiscal_list_reimbursable_expenses":
         listing = {"limit": _bounded_limit(values)}
@@ -903,22 +1172,36 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
     if name == "fiscal_update_transaction":
         _reject_unknown(values, TRANSACTION_UPDATE_PROPERTIES)
         changes: dict[str, Any] = {
-            "transaction_id": _required_str(values, "transaction_id", max_length=120),
+            "transaction_id": _required_uuid(values, "transaction_id"),
             "expected_version": _positive_int(values, "expected_version", required=True),
         }
+        if "kind" in values:
+            if values["kind"] not in MANUAL_TRANSACTION_KINDS:
+                raise invalid_params(
+                    "kind must be one of income, expense, transfer, credit_purchase, repayment or borrowing",
+                    field="kind",
+                )
+            changes["kind"] = values["kind"]
+        if "amount_minor" in values:
+            changes["amount_minor"] = _positive_int(values, "amount_minor", required=True)
+        if "occurred_at" in values:
+            changes["occurred_at"] = _aware_datetime(values, "occurred_at")
         if "title" in values:
             changes["title"] = _required_str(values, "title", max_length=120)
         if "note" in values:
             changes["note"] = None if values["note"] is None else _required_str(values, "note", max_length=500)
-        if "category_id" in values:
-            changes["category_id"] = None if values["category_id"] is None else _required_str(values, "category_id", max_length=120)
+        if "account_id" in values:
+            changes["account_id"] = _required_uuid(values, "account_id")
+        for key in ("category_id", "destination_account_id", "credit_cycle_id"):
+            if key in values:
+                changes[key] = _optional_uuid(values, key)
         if len(changes) == 2:
-            raise invalid_params("give at least one of title, note or category_id", field="arguments")
+            raise invalid_params("give at least one editable transaction field", field="arguments")
         return changes
     if name == "fiscal_update_reimbursement":
         _reject_unknown(values, REIMBURSEMENT_UPDATE_PROPERTIES)
         update: dict[str, Any] = {
-            "claim_id": _required_str(values, "claim_id", max_length=120),
+            "claim_id": _required_uuid(values, "claim_id"),
             "expected_version": _positive_int(values, "expected_version", required=True),
             "idempotency_key": _idempotency_key(values),
         }
@@ -937,12 +1220,12 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
             raise invalid_params("give at least one field to change", field="arguments")
         return update
     if name == "fiscal_submit_reimbursement":
-        return {"claim_id": _required_str(values, "claim_id", max_length=120), "expected_version": _positive_int(values, "expected_version", required=True)}
+        return {"claim_id": _required_uuid(values, "claim_id"), "expected_version": _positive_int(values, "expected_version", required=True)}
     if name == "fiscal_record_reimbursement_receipt":
         return _validate_reimbursement_receipt(values)
     if name == "fiscal_cancel_reimbursement_outstanding":
         return {
-            "claim_id": _required_str(values, "claim_id", max_length=120),
+            "claim_id": _required_uuid(values, "claim_id"),
             "expected_version": _positive_int(values, "expected_version", required=True),
             "idempotency_key": _idempotency_key(values),
         }
@@ -951,10 +1234,10 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
         if values.get("plan_id") is not None:
             if set(values) - {"plan_id"}:
                 raise invalid_params("plan_id cannot be combined with list filters", field="plan_id")
-            return {"plan_id": _required_str(values, "plan_id", max_length=120)}
+            return {"plan_id": _required_uuid(values, "plan_id")}
         listing: dict[str, Any] = {"limit": _bounded_limit(values, default=20)}
-        if values.get("account_id") is not None:
-            listing["account_id"] = _required_str(values, "account_id", max_length=120)
+        if (account_id := _optional_uuid(values, "account_id")) is not None:
+            listing["account_id"] = account_id
         if values.get("status") is not None:
             if values["status"] not in INSTALLMENT_PLAN_STATUSES:
                 raise invalid_params("status is unsupported", field="status")
@@ -963,8 +1246,8 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
             listing["cursor"] = _required_str(values, "cursor", max_length=512)
         return listing
     if name == "fiscal_check_installment":
-        _reject_unknown(values, {"transaction_id": {"type": "string"}})
-        return {"transaction_id": _required_str(values, "transaction_id", max_length=120)}
+        _reject_unknown(values, {"transaction_id": {"type": "string", "format": "uuid"}})
+        return {"transaction_id": _required_uuid(values, "transaction_id")}
     if name == "fiscal_convert_to_installment":
         return _validate_installment_convert(values)
     if name == "fiscal_create_account":
@@ -972,27 +1255,7 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
     if name == "fiscal_create_category":
         return _validate_category(values)
     if name == "fiscal_search_ledger":
-        result: dict[str, Any] = {}
-        for key in ("date_from", "date_to"):
-            if (value := _optional_date(values, key)) is not None:
-                result[key] = value
-        for key in ("amount_min_minor", "amount_max_minor"):
-            value = _positive_int(values, key)
-            if value is not None:
-                result[key] = value
-        for key in ("category_id", "account_id", "query", "cursor"):
-            value = values.get(key)
-            if value is not None:
-                if not isinstance(value, str):
-                    raise invalid_params(f"{key} must be a string", field=key)
-                if key == "query" and len(value) > 120:
-                    raise invalid_params("query exceeds 120 characters", field=key)
-                result[key] = value
-        limit = values.get("limit", 50)
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
-            raise invalid_params("limit must be between 1 and 100", field="limit")
-        result["limit"] = limit
-        return result
+        return _validate_ledger_filters(values, allow_pagination=True)
     if name == "fiscal_create_import_batch":
         source = _required_str(values, "source", max_length=32)
         if source not in {member.value for member in ImportSource}:
@@ -1013,7 +1276,7 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
             "idempotency_key": idempotency_key,
         }
     if name in {"fiscal_get_import_batch", "fiscal_validate_import_batch", "fiscal_commit_import_batch", "fiscal_ignore_import_batch"}:
-        batch_id = _required_str(values, "batch_id", max_length=120)
+        batch_id = _required_uuid(values, "batch_id")
         result = {"batch_id": batch_id}
         if name != "fiscal_get_import_batch":
             expected = _positive_int(values, "expected_version", required=True)
@@ -1050,6 +1313,82 @@ def validate_tool_arguments(name: str, arguments: Any) -> dict[str, Any]:
         if fmt != "csv":
             raise invalid_params("only csv export is supported in phase one", field="format")
         return {"period_kind": period_kind, "period": period, "format": fmt}
+    if name == "fiscal_void_transaction":
+        _reject_unknown(values, TRANSACTION_VOID_PROPERTIES)
+        return {
+            "transaction_id": _required_uuid(values, "transaction_id"),
+            "expected_version": _positive_int(values, "expected_version", required=True),
+        }
+    if name == "fiscal_get_period_drill_down":
+        _reject_unknown(values, PERIOD_DRILL_DOWN_PROPERTIES)
+        period_kind = _required_str(values, "period_kind", max_length=5)
+        if period_kind not in {"month", "year"}:
+            raise invalid_params("period_kind must be month or year", field="period_kind")
+        period = _required_str(values, "period", max_length=7)
+        if period_kind == "month" and not PERIOD_RE.fullmatch(period):
+            raise invalid_params("period must use YYYY-MM for month drill-down", field="period")
+        if period_kind == "year" and not YEAR_RE.fullmatch(period):
+            raise invalid_params("period must use YYYY for year drill-down", field="period")
+        expected_rev = values.get("expected_data_revision")
+        if isinstance(expected_rev, bool) or not isinstance(expected_rev, int) or expected_rev < 0:
+            raise invalid_params(
+                "expected_data_revision must be an integer >= 0",
+                field="expected_data_revision",
+            )
+        result = {
+            "period_kind": period_kind,
+            "period": period,
+            "expected_data_revision": expected_rev,
+            "limit": _bounded_limit(values),
+        }
+        for key in ("category_id", "account_id", "merchant_id"):
+            if (parsed_id := _optional_uuid(values, key)) is not None:
+                result[key] = parsed_id
+        if values.get("source") is not None:
+            if values["source"] not in TRANSACTION_SOURCES:
+                raise invalid_params("source is unsupported", field="source")
+            result["source"] = values["source"]
+        if values.get("cursor") is not None:
+            result["cursor"] = _required_str(values, "cursor", max_length=512)
+        return result
+    if name == "fiscal_list_credit_cycle_transactions":
+        _reject_unknown(values, CREDIT_CYCLE_TRANSACTIONS_PROPERTIES)
+        result = {
+            "cycle_id": _required_uuid(values, "cycle_id"),
+            "limit": _bounded_limit(values),
+        }
+        if values.get("cursor") is not None:
+            result["cursor"] = _required_str(values, "cursor", max_length=512)
+        return result
+    if name == "fiscal_get_spending_report":
+        _reject_unknown(values, SPENDING_REPORT_PROPERTIES)
+        result = {}
+        for key in ("date_from", "date_to"):
+            if (value := _optional_date(values, key)) is not None:
+                result[key] = value
+        if "date_from" in result and "date_to" in result and result["date_from"] > result["date_to"]:
+            raise invalid_params("date_from must not be after date_to", field="date_from")
+        return result
+    if name == "fiscal_get_installment_liabilities":
+        _reject_unknown(values, INSTALLMENT_LIABILITIES_PROPERTIES)
+        result = {}
+        if (account_id := _optional_uuid(values, "account_id")) is not None:
+            result["account_id"] = account_id
+        return result
+    if name == "fiscal_export_transactions":
+        return _validate_ledger_filters(values, allow_pagination=False)
+    if name == "fiscal_get_monthly_trend":
+        _reject_unknown(values, MONTHLY_TREND_PROPERTIES)
+        months = values.get("months", 12)
+        if isinstance(months, bool) or not isinstance(months, int) or not 1 <= months <= 24:
+            raise invalid_params("months must be an integer between 1 and 24", field="months")
+        result = {"months": months}
+        if values.get("end_month") is not None:
+            end_month = _required_str(values, "end_month", max_length=7)
+            if not PERIOD_RE.fullmatch(end_month):
+                raise invalid_params("end_month must use YYYY-MM", field="end_month")
+            result["end_month"] = end_month
+        return result
     raise FiscalMCPError("unknown_tool", f"Unknown Fiscal MCP tool {name!r}.")
 
 

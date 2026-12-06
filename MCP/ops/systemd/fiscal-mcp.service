@@ -18,6 +18,9 @@ TimeoutStartSec=30s
 TimeoutStopSec=30s
 KillSignal=SIGTERM
 UMask=0077
+StateDirectory=fiscal-mcp
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/fiscal-mcp
 
 NoNewPrivileges=true
 PrivateDevices=true

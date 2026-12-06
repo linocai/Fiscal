@@ -18,110 +18,98 @@
 <body>
 <main>
   <div class="card">
-    <h1>Fiscal Agent 接入说明</h1>
+    <h1>Fiscal Agent 接入说明（V2.5.0）</h1>
     <p>这是 Fiscal 给联网 Agent 使用的公开说明页。页面不包含任何密钥、账单或个人数据。</p>
     <p><strong>MCP endpoint：</strong> <code>https://mcp.fiscal.linotsai.top/mcp</code></p>
     <p><strong>机器配置：</strong> <a href="/.well-known/fiscal-agent.json">/.well-known/fiscal-agent.json</a></p>
   </div>
   <div class="card">
-    <h2>标准使用顺序</h2>
+    <h2>认证与标准使用顺序</h2>
     <ol>
-      <li>Agent 读取本页或 discovery JSON，使用 <code>POST /auth/challenges</code> 创建 <code>session</code> 申请，拿到 4 位 <code>pairing_code</code>。</li>
-      <li>Agent 告诉用户：“请在批准页批准配对码 XXXX”。批准页是固定网址 <code>https://console.fiscal.linotsai.top/agent/approve/</code>，用户输入 Google Authenticator 当前 6 位验证码。</li>
-      <li>Agent 使用返回的 <code>poll_token</code> 作为 <code>X-Fiscal-Poll-Token</code> 轮询申请，拿到短期 <code>session_token</code>。</li>
-      <li>Agent 用 <code>Authorization: Session &lt;session_token&gt;</code> 调用 MCP（<code>initialize</code>、<code>tools/list</code>、<code>tools/call</code> 都校验）。Session 失效或未知时任何 <code>/mcp</code> 请求都返回 HTTP 401、<code>error.code</code> 为 <code>session_expired</code>，可用 <code>ping</code> 低成本探测。会话空闲 2 小时失效，最长 8 小时。</li>
-      <li>读取、分析和暂存账单可以直接完成。要提交到账本时，Agent 用当前 Session 创建 <code>write_window</code> 申请，用户在同一批准页再批准一次；之后 <strong>30 分钟</strong>内该 Session 的所有提交都不再需要批准。</li>
+      <li><strong>读 / 分析 / 导出 / 暂存（0 验证码）</strong>：Agent 在本地环境配置专用长期 <code>FISCAL_MCP_AGENT_KEY</code>，调用 <code>/mcp</code> 时携带 <code>Authorization: Bearer &lt;FISCAL_MCP_AGENT_KEY&gt;</code>。该 Key 固定仅拥有 <code>read:reports</code>、<code>read:ledger</code>、<code>export:reports</code>、<code>stage:imports</code> 四项权限，<strong>绝不含写入权限</strong>。</li>
+      <li><strong>需要写入或提交时申请写入窗口</strong>：Agent 持同一 <code>Bearer</code> Key 调用 <code>POST /auth/challenges</code>（<code>kind: "write_window"</code>），获得 4 位 <code>pairing_code</code> 与 <code>poll_token</code>。匿名建会话入口（<code>kind: "session"</code>）已永久关闭。</li>
+      <li><strong>用户本人批准</strong>：Agent 告诉用户：“请在批准页批准配对码 XXXX”。批准页是固定网址 <code>https://console.fiscal.linotsai.top/agent/approve/</code>，用户输入 Google Authenticator 当前 6 位验证码。</li>
+      <li><strong>轮询确认开窗</strong>：Agent 携带 <code>X-Fiscal-Poll-Token</code> 轮询 <code>GET /auth/challenges/{challenge_id}</code>，看到 <code>status: "approved"</code> 与 <code>write_window_expires_at</code> 后即可执行全部 15 个写工具。</li>
+      <li><strong>60 分钟持久化窗口</strong>：写入窗口绑定到该 Agent Key 指纹，有效期 <strong>60 分钟</strong>，通过单机 SQLite 持久化（网关重启或发布后仍有效）；到期自动退回只读 + 暂存权限。</li>
     </ol>
-    <p class="note">每个验证码只能批准一次；用户连续批准两条申请时，需要等下一个验证码（约 30 秒）。同一来源最多同时挂 2 条会话申请，同一 Session 只保留最新一条写入窗口申请。</p>
-    <p class="note">网关重启或发布后，所有 Session 与写入窗口都会失效（返回 <code>session_expired</code>）；重新创建申请即可。同一来源最多同时挂 2 条会话申请；输错验证码只会触发限流，不会撤销申请。</p>
+    <p class="note">每个 6 位验证码仅接受一次（防重放状态持久化在 SQLite）；连续批准两次需等待下一个 30 秒时间步。每个 Agent Key 每 15 分钟最多发起 5 次写入窗口申请（仅保留最新 1 条待批），单条申请错码达到 5 次直接锁定失效（<code>429 challenge_locked</code>）。</p>
   </div>
   <div class="card">
-    <h2>1. 创建 session challenge</h2>
-<pre>POST https://mcp.fiscal.linotsai.top/auth/challenges
-Content-Type: application/json
-
-{"kind": "session", "client_label": "my-agent", "intent": "整理本周账单"}
-
-201 Created
-{"challenge_id": "fiscal_challenge_v1_…", "poll_token": "fiscal_challenge_v1_…",
- "kind": "session", "expires_at": "2026-10-16T12:10:00+00:00", "pairing_code": "K7P2",
- "approval_url": "https://console.fiscal.linotsai.top/agent/approve/"}</pre>
-    <p><code>scopes</code> 可选，默认即全部 Session 权限：<code>read:reports</code>、<code>read:ledger</code>、<code>stage:imports</code>、<code>export:reports</code>。申请 10 分钟内有效；待批准申请过多时返回 429 <code>too_many_pending</code>。<code>intent</code> 会公开显示在批准页上，不要写入账单明细或个人信息。</p>
-  </div>
-  <div class="card">
-    <h2>2. 轮询拿 token</h2>
-<pre>GET https://mcp.fiscal.linotsai.top/auth/challenges/{challenge_id}
-X-Fiscal-Poll-Token: {poll_token}
-
-200 OK  {"challenge_id": "…", "kind": "session", "status": "pending", "expires_at": "…"}
-200 OK  {"challenge_id": "…", "kind": "session", "status": "approved", "expires_at": "…",
-         "session_token": "fiscal_session_v1_…"}</pre>
-    <p><code>write_window</code> 申请批准后返回 <code>write_window_expires_at</code>，不返回 token。建议每 3–5 秒轮询一次。</p>
-  </div>
-  <div class="card">
-    <h2>3. 调用工具</h2>
+    <h2>1. 直接调用只读、导出与暂存工具（0 验证码）</h2>
 <pre>POST https://mcp.fiscal.linotsai.top/mcp
-Authorization: Session fiscal_session_v1_…
+Authorization: Bearer ${FISCAL_MCP_AGENT_KEY}
 Content-Type: application/json
 
 {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
  "params": {"name": "fiscal_list_accounts", "arguments": {}}}</pre>
     <ul>
-      <li>金额字段 <code>amount_minor</code> 是<strong>整数分</strong>（12.34 元 = <code>1234</code>）；<code>occurred_at</code> 必须带时区，例如 <code>2026-10-14T12:00:00+08:00</code>。</li>
-      <li>先用 <code>fiscal_list_accounts</code> / <code>fiscal_list_categories</code> 拿到账户与分类 ID，再生成候选。</li>
+      <li>金额字段 <code>amount_minor</code> 是<strong>整数分</strong>（12.34 元 = <code>1234</code>）；<code>occurred_at</code> 必须带时区，例如 <code>2026-12-06T12:00:00+08:00</code>。</li>
+      <li>先用 <code>fiscal_list_accounts</code> / <code>fiscal_list_categories</code> 拿到账户（含账单构成与未结清账期）与分类（含真实 <code>color_hex</code>、<code>icon</code>、<code>examples</code>、<code>sort_order</code>）。</li>
       <li>还款到固定账期信用账户（<code>cycle_mode</code> 不是 <code>on_demand</code>）时，候选必须带 <code>credit_cycle_id</code>，从该账户的 <code>open_cycles[].cycle_id</code> 里选；随借随还账户不要带。</li>
       <li>工具错误以 <code>isError: true</code> 返回，<code>error.code</code>、<code>error.message</code> 来自后端；<code>error.details.http_status</code> 与 <code>backend_details</code> 帮助定位原因。</li>
     </ul>
   </div>
   <div class="card">
-    <h2>4. 开启写入窗口再提交</h2>
+    <h2>2. 申请 60 分钟写入窗口并轮询</h2>
 <pre>POST https://mcp.fiscal.linotsai.top/auth/challenges
-Authorization: Session fiscal_session_v1_…
+Authorization: Bearer ${FISCAL_MCP_AGENT_KEY}
 Content-Type: application/json
 
-{"kind": "write_window", "intent": "提交本周 12 笔"}
+{"kind": "write_window", "client_label": "my-agent", "intent": "提交本周 12 笔账单"}
 
-201 Created  {"challenge_id": "…", "poll_token": "…", "kind": "write_window", "pairing_code": "R4MZ", …}</pre>
-    <p>用户批准后，同一个 Session 在 30 分钟内直接调用提交工具，参数里不需要任何授权字段：</p>
-<pre>{"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+201 Created
+{"challenge_id": "fiscal_challenge_v1_…", "poll_token": "fiscal_challenge_v1_…",
+ "kind": "write_window", "expires_at": "2026-12-06T12:10:00+00:00", "pairing_code": "R4MZ",
+ "approval_url": "https://console.fiscal.linotsai.top/agent/approve/"}</pre>
+<pre>GET https://mcp.fiscal.linotsai.top/auth/challenges/{challenge_id}
+X-Fiscal-Poll-Token: {poll_token}
+
+200 OK  {"challenge_id": "…", "kind": "write_window", "status": "pending", "expires_at": "…", "pairing_code": "R4MZ"}
+200 OK  {"challenge_id": "…", "kind": "write_window", "status": "approved", "expires_at": "…",
+         "pairing_code": "R4MZ", "write_window_expires_at": "2026-12-06T13:02:00+00:00"}</pre>
+    <p>申请 10 分钟内有效，建议每 3–5 秒轮询一次。<code>intent</code> 会公开显示在批准页上，不要写入账单明细或个人隐私。若未携带有效 Agent Key 会返回 401/403；传 <code>kind: "session"</code> 返回 400 <code>session_challenge_disabled</code>。</p>
+  </div>
+  <div class="card">
+    <h2>3. 窗口期内执行写入与提交</h2>
+<pre>POST https://mcp.fiscal.linotsai.top/mcp
+Authorization: Bearer ${FISCAL_MCP_AGENT_KEY}
+Content-Type: application/json
+
+{"jsonrpc": "2.0", "id": 7, "method": "tools/call",
  "params": {"name": "fiscal_commit_import_batch",
             "arguments": {"batch_id": "3f6c1d2e-8a4b-4c1e-9f00-2b7d5e6a9c10",
-                          "expected_version": 2, "idempotency_key": "commit-2026w42-01"}}}</pre>
+                          "expected_version": 2, "idempotency_key": "commit-2026w49-01"}}}</pre>
     <ul>
-      <li>窗口未开或已过期时，提交、新建账户/分类以及现金流计划的新建/确认/入账/取消都返回 <code>write_window_required</code>，重新申请写入窗口即可。窗口只属于发起它的 Session；只读 Session（如用户面板）不能申请写入窗口。</li>
-      <li>提交是幂等的：网络错误或后端 5xx 时，用<strong>完全相同</strong>的参数（同一 <code>idempotency_key</code>）重试，不会重复入账。</li>
+      <li>窗口未开或已过期时，全部 15 个写工具都会返回 <code>write_window_required</code>，重新申请写入窗口即可。提交批次所需的 HMAC 确认凭据由网关在窗口期内自动签发。</li>
+      <li>提交、报销与分期写入是幂等的：网络错误或后端 5xx 时，用<strong>完全相同</strong>的参数和 <code>idempotency_key</code> 重试，不会重复入账。</li>
     </ul>
   </div>
   <div class="card">
-    <h2>工具一览</h2>
+    <h2>工具一览（共 37 个，其中 15 个受 60 分钟写入窗口保护）</h2>
     <ul>
-      <li><code>fiscal_get_monthly_report</code> / <code>fiscal_get_yearly_report</code>：月报、年报；余额未知的账户带 <code>opening_balance_status</code> 等状态字段。</li>
-      <li><code>fiscal_list_accounts</code> / <code>fiscal_list_categories</code>：账户（含固定账期信用账户的未结清账期）与分类。</li>
-      <li><code>fiscal_create_account</code> / <code>fiscal_create_category</code>：新建钱包/账户（<code>cash</code> 现金与微信/支付宝余额、<code>debit</code> 储蓄卡、<code>credit</code> 信用账户，期初余额为整数分）与收支分类（可带 <code>aliases</code>、<code>examples</code> 帮助归类）。与提交一样需要已开启写入窗口；有期初欠款的信用账户须给 <code>opening_balance_as_of_date</code> 与 <code>opening_due_date</code>。</li>
-      <li>账户规则（后端只返回笼统的 <code>invalid_account_configuration</code>，请先按此核对）：<code>cash</code>/<code>debit</code> 不带额度、账单日、还款日、账期模式；固定账期信用账户（<code>statement_day_cutoff</code> / <code>previous_calendar_month</code>）必须带额度和 1–28 的账单日、还款日，有期初欠款时还要 <code>opening_balance_as_of_date</code> 与 <code>opening_due_date</code>；随借随还（<code>on_demand</code>）不带额度、账单日、还款日，有期初欠款时只需 <code>opening_balance_as_of_date</code>。随借随还账户不能记消费，借钱用 <code>borrowing</code>、还钱用 <code>repayment</code>。</li>
-      <li><code>fiscal_search_ledger</code>：分页搜索已入账交易，结果含报销关联（<code>reimbursement_relations</code>）。</li>
-      <li>修改：<code>fiscal_update_transaction</code> 只改已入账交易的标题、备注、分类（金额、账户、时间不变）；<code>fiscal_update_reimbursement</code> 修改报销单的标题、报销方、预计日期、备注或整组消费（传 <code>expenses</code> 即整体替换，可用来追加消费），不会新建报销单。两者都需要写入窗口，改前先读出当前 <code>version</code>。</li>
-      <li>报销：<code>fiscal_list_reimbursable_expenses</code> 找到可报销的已入账消费（<code>available_minor</code> 为还能报的金额）→ <code>fiscal_create_reimbursement</code> 把一笔或多笔消费挂到同一个报销方（每笔可只报一部分），默认立即提交，待回款自动出现在待入账；钱回来后用 <code>fiscal_record_reimbursement_receipt</code> 记回款（可分多次，写入实际金额、时间与到账账户）；确定收不回来用 <code>fiscal_cancel_reimbursement_outstanding</code>。<code>fiscal_list_reimbursements</code> 查看状态与未回款金额；草稿用 <code>fiscal_submit_reimbursement</code> 提交。写操作需要写入窗口；若网络中断结果不明，用<strong>完全相同的参数和 <code>idempotency_key</code></strong> 重试，网关会返回原结果、不会重复入账；不要换新 key 重试，除非先用 <code>fiscal_list_reimbursements</code> 确认上次确实没有记上。</li>
-      <li>分期：先用 <code>fiscal_check_installment</code> 检查一笔已入账信用消费能否转分期（只有消费所在账期账单日未到、且消费后该账期没有还款或减免时才 eligible；<code>start_options</code> 里 <code>eligible=true</code> 的 <code>statement_date</code> 才能作为起始账单日），再在写入窗口内用 <code>fiscal_convert_to_installment</code> 把它转成分期计划。只能转账单日未到的信用消费；整笔消费仍按购买日计入当月消费，分期只决定每期账单的应还金额。没有手续费时不传手续费字段；有手续费时同时给出 <code>fee_category_id</code> 和带时区的 <code>fee_occurred_at</code>。用 <code>fiscal_list_installment_plans</code> 查看各期。写操作需要写入窗口；若网络中断结果不明，用<strong>完全相同的参数和 <code>idempotency_key</code></strong> 重试，不要换新 key，除非先用 <code>fiscal_list_installment_plans</code> 确认上次确实没有转上。</li>
-      <li><code>fiscal_list_cash_flow_items</code> / <code>fiscal_get_cash_flow_outlook</code>：未来待入账计划（含信用卡账期与报销回款；传 <code>month</code> 看已入账/已取消历史）与未来 30 天现金流汇总。</li>
-      <li><code>fiscal_create_cash_flow_item</code> → <code>fiscal_confirm_cash_flow_item</code> → <code>fiscal_settle_cash_flow_item</code>；不会发生的用 <code>fiscal_cancel_cash_flow_item</code>。新建的计划状态为“预计”，必须先确认才能入账；入账写入实际金额（整数分）、实际时间（带时区）和账户，生成正式账目。这四个写操作都需要写入窗口，并带 <code>idempotency_key</code>（新建与入账）以便安全重试。</li>
-      <li><code>fiscal_create_import_batch</code> → <code>fiscal_validate_import_batch</code> → <code>fiscal_commit_import_batch</code>；不要的批次用 <code>fiscal_ignore_import_batch</code>；<code>fiscal_get_import_batch</code> 查看状态与校验错误。</li>
-      <li><code>fiscal_export_report</code>：月度或年度 CSV（base64）。</li>
+      <li><strong>报表与趋势（只读）</strong>：<code>fiscal_get_monthly_report</code>、<code>fiscal_get_yearly_report</code>、<code>fiscal_get_monthly_trend</code>（一次返回近 N 月收支汇总，默认 12 上限 24）、<code>fiscal_get_spending_report</code>（任意日期区间分层分类与双口径趋势）、<code>fiscal_get_period_drill_down</code>（同 <code>expected_data_revision</code> 按分类/商户/账户/来源精确下钻）。</li>
+      <li><strong>账户、账期与分类（只读）</strong>：<code>fiscal_list_accounts</code>（含固定账期信用账户未结清账单及消费/期初/分期本金/分期手续费构成）、<code>fiscal_list_credit_cycle_transactions</code>（展开某期账单逐笔明细）、<code>fiscal_list_categories</code>（含 <code>color_hex</code>、<code>icon</code>、<code>examples</code>、<code>sort_order</code>、<code>is_balance_adjustment</code>）。</li>
+      <li><strong>流水查询与导出（只读 / 导出）</strong>：<code>fiscal_search_ledger</code>（支持 <code>kind</code>、<code>source</code>、<code>classification</code> 如 <code>uncategorized</code>、<code>include_voided</code> 与游标分页）、<code>fiscal_export_transactions</code>（按筛选条件导出流水 CSV，base64 + 东八区文件名）、<code>fiscal_export_report</code>（月报/年报 CSV）。</li>
+      <li><strong>主数据写入（需写入窗口）</strong>：<code>fiscal_create_account</code>、<code>fiscal_create_category</code>（支持 <code>is_balance_adjustment</code> 用于双向平账分类）。</li>
+      <li><strong>记账纠错与作废（需写入窗口）</strong>：<code>fiscal_update_transaction</code>（支持修改人工交易的类型、金额、时间、标题、备注、账户、分类、目标账户与还款账期，切换类型自动清理不兼容引用）、<code>fiscal_void_transaction</code>（乐观锁作废，后端自动校验报销/分期/余额锁定）。</li>
+      <li><strong>现金流计划</strong>：只读 <code>fiscal_list_cash_flow_items</code> / <code>fiscal_get_cash_flow_outlook</code>；写入（需窗口）<code>fiscal_create_cash_flow_item</code> → <code>fiscal_confirm_cash_flow_item</code> → <code>fiscal_settle_cash_flow_item</code> / <code>fiscal_cancel_cash_flow_item</code>。</li>
+      <li><strong>报销</strong>：只读 <code>fiscal_list_reimbursements</code>（支持游标分页与 <code>include_voided</code>）/ <code>fiscal_list_reimbursable_expenses</code>；写入（需窗口）<code>fiscal_create_reimbursement</code>、<code>fiscal_submit_reimbursement</code>、<code>fiscal_update_reimbursement</code>、<code>fiscal_record_reimbursement_receipt</code>、<code>fiscal_cancel_reimbursement_outstanding</code>。</li>
+      <li><strong>分期</strong>：只读 <code>fiscal_list_installment_plans</code>、<code>fiscal_get_installment_liabilities</code>（单卡或全卡未来按月本息还款表）、<code>fiscal_check_installment</code>；写入（需窗口）<code>fiscal_convert_to_installment</code>。</li>
+      <li><strong>导入批次</strong>：暂存与校验（0 验证码）<code>fiscal_create_import_batch</code>、<code>fiscal_get_import_batch</code>、<code>fiscal_validate_import_batch</code>、<code>fiscal_ignore_import_batch</code>；正式入账（需窗口）<code>fiscal_commit_import_batch</code>。</li>
     </ul>
   </div>
   <div class="card">
     <h2>Agent 应遵守的边界</h2>
     <ul>
-      <li><strong>不得向用户索取验证码</strong>：只告诉用户配对码，验证码由用户本人在批准页输入。也不索取或记录个人 Fiscal API key。</li>
-      <li>验证码、Session token 和 poll token 都不得写入日志、账单备注或公开回答。</li>
-      <li>先导入、校验、展示摘要并得到用户确认，再申请写入窗口；窗口内也只提交用户已确认的批次。</li>
-      <li>个人 Fiscal API key 是人工使用的 break-glass 兜底钥匙，不属于 Agent 自动流程。</li>
+      <li><strong>不得向用户索取验证码</strong>：只告诉用户配对码，验证码由用户本人在批准页输入。</li>
+      <li>Agent Key、验证码与 poll token 都不得写入日志、账单备注或公开回答。</li>
+      <li>先暂存、校验、展示摘要并得到用户确认，再申请写入窗口；窗口内也只执行用户确认过的写入。</li>
+      <li>桌面只读面板在 <a href="/">console.fiscal.linotsai.top</a>，使用独立 TOTP 登录（空闲 7 天 / 最长 30 天，只读，绝不允许开启写入窗口）。Break-glass Key 仅限本人人工应急使用。</li>
     </ul>
-    <p class="note">如果 Session 过期，重新创建 session challenge 即可；不需要重新配置 Agent。</p>
   </div>
   <div class="card">
     <h2>用户批准页面</h2>
-    <p><a href="/agent/approve/">打开 TOTP 批准页面</a>（固定网址，可加入书签）。页面只在有待批准申请时显示输入框；只有能提供当前验证码的人才能批准操作。</p>
+    <p><a href="/agent/approve/">打开写入窗口批准页面</a>（固定网址，可加入书签）。页面仅展示已认证 Agent 发起的写入窗口申请；只有能提供当前 6 位验证码的人才能批准。</p>
   </div>
 </main>
 </body>

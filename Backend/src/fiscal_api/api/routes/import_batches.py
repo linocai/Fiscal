@@ -27,7 +27,6 @@ router = APIRouter(
     "",
     response_model=ImportBatchResponse,
     status_code=http_status.HTTP_201_CREATED,
-    dependencies=[formal_mutation("ai", "ledger", "accounts", "reports")],
 )
 async def create_import_batch(
     request: ImportBatchCreate,
@@ -60,7 +59,6 @@ async def get_import_batch(
 @router.post(
     "/{batch_id}/validate",
     response_model=ImportBatchResponse,
-    dependencies=[formal_mutation("ai", "ledger", "accounts", "reports")],
 )
 async def validate_import_batch(
     batch_id: UUID,
@@ -86,7 +84,6 @@ async def commit_import_batch(
 @router.post(
     "/{batch_id}/ignore",
     response_model=ImportBatchResponse,
-    dependencies=[formal_mutation("ai")],
 )
 async def ignore_import_batch(
     batch_id: UUID,
